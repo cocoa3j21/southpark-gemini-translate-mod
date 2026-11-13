@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <title>South Park AI Translate</title>
+  <style>
+    :root {
+      --bg-color: #141414;
+      --card-bg: #1f1f1f;
+      --border-color: #333333;
+      --text-main: #f3f4f6;
+      --text-muted: #9ca3af;
+      --accent: #38bdf8;
+      --accent-hover: #0284c7;
+      --danger: #ef4444;
+      --success: #10b981;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      width: 360px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      background-color: var(--bg-color);
+      color: var(--text-main);
+      padding: 12px 14px;
+      font-size: 12.5px;
+      line-height: 1.4;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border-color);
+      margin-bottom: 10px;
+    }
+
+    header img {
+      width: 24px;
+      height: 24px;
+    }
+
+    header h1 {
+      font-size: 14px;
+      font-weight: 700;
+      flex-grow: 1;
+      letter-spacing: 0.02em;
+    }
+
+    .badge-version {
+      font-size: 10px;
+      background: #2a2a2a;
+      color: var(--accent);
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-weight: 600;
+    }
+
+    .form-group {
+      margin-bottom: 10px;
+    }
+
+    .form-row-2col {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+
+    label {
+      display: block;
+      font-weight: 600;
+      margin-bottom: 4px;
+      font-size: 11.5px;
+      color: #e5e7eb;
+    }
+
+    .sub-label {
+      display: block;
+      font-size: 10.5px;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    input[type="text"],
+    input[type="password"],
+    select {
+      width: 100%;
+      background: var(--card-bg);
+      border: 1px solid var(--border-color);
+      border-radius: 6px;
+      padding: 6px 8px;
+      color: var(--text-main);
+      font-size: 12px;
+      outline: none;
+      transition: border-color 0.2s;
+    }
+
+    input[type="text"]:focus,
+    input[type="password"]:focus,
+    select:focus {
+      border-color: var(--accent);
+    }
+
+    .radio-group {
+      display: flex;
+      gap: 12px;
+      background: var(--card-bg);
+      padding: 6px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border-color);
+    }
+
+    .radio-group label {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 0;
+      cursor: pointer;
+      font-weight: normal;
+    }
+
+    .card {
+      background: var(--card-bg);
+      border: 1px solid var(--border-color);
+      border-radius: 6px;
+      padding: 10px;
+      margin-bottom: 10px;
+    }
+
+    .link-external {
+      color: var(--accent);
+      text-decoration: none;
+      font-size: 11px;
+    }
+
+    .link-external:hover {
+      text-decoration: underline;
+    }
+
+    .button-row {
+      display: flex;
+      gap: 8px;
+      margin-top: 12px;
+    }
+
+    button {
+      flex: 1;
+      padding: 8px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      border: none;
+      transition: background 0.2s, opacity 0.2s;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: #0f172a;
+    }
+
+    .btn-primary:hover {
+      background: var(--accent-hover);
+    }
+
+    .btn-secondary {
+      background: #2a2a2a;
+      color: var(--text-main);
+      border: 1px solid var(--border-color);
+    }
+
+    .btn-secondary:hover {
+      background: #383838;
+    }
+
+    #status_message {
+      margin-top: 10px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      font-size: 11px;
+      display: none;
+    }
+
+    #status_message.success {
+      display: block;
+      background: rgba(16, 185, 129, 0.15);
+      border: 1px solid var(--success);
+      color: #6ee7b7;
+    }
+
+    #status_message.error {
+      display: block;
+      background: rgba(239, 68, 68, 0.15);
+      border: 1px solid var(--danger);
+      color: #fca5a5;
+    }
+
+    .engine-section {
+      display: none;
+    }
+    .engine-section.active {
+      display: block;
+    }
+
+    .footer-tools {
+      margin-top: 8px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
+      color: var(--text-muted);
+      border-top: 1px solid var(--border-color);
+      padding-top: 8px;
+    }
+
+    .btn-text {
+      background: none;
+      border: none;
+      color: var(--text-muted);
+      cursor: pointer;
+      font-size: 11px;
+      padding: 0;
+      text-decoration: underline;
+    }
+
+    .btn-text:hover {
+      color: #e5e7eb;
+    }
+  </style>
+</head>
+<body>
+
+  <header>
+    <img src="static/icon48.png" alt="Icon">
+    <h1>South Park AI Translate</h1>
+    <span class="badge-version">Mod v2.2</span>
+  </header>
+
+  <form id="settings_form">
+
+    <!-- 翻訳エンジン選択 -->
+    <div class="form-group">
+      <label>翻訳エンジン</label>
+      <div class="radio-group">
+        <label>
+          <input type="radio" name="engine" value="gemini" checked>
+          <span>Gemini AI (推奨)</span>
+        </label>
+        <label>
+          <input type="radio" name="engine" value="deepl">
+          <span>DeepL API</span>
+        </label>
+      </div>
+    </div>
+
+    <!-- Gemini 設定エリア -->
+    <div id="gemini_section" class="card engine-section active">
+      <div class="form-group">
+        <label for="gemini_key">Gemini API Key</label>
+        <input type="password" id="gemini_key" placeholder="AIzaSy...">
+        <div style="margin-top: 4px; display: flex; justify-content: space-between;">
+          <a href="https://aistudio.google.com/app/apikey" target="_blank" class="link-external">Google AI Studioでキーを無料取得 ↗</a>
+          <a href="#" id="toggle_key_vis" class="link-external">表示</a>
+        </div>
+      </div>
+
+      <div class="form-group" style="margin-bottom: 0;">
+        <span class="sub-label">使用モデル（自動選択）: <strong id="gemini_fixed_model_label">—</strong></span>
+        <span class="sub-label" id="gemini_model_switch_reason" style="display:block;margin-top:2px;color:var(--text-muted);"></span>
+      </div>
+    </div>
+
+    <!-- DeepL 設定エリア -->
+    <div id="deepl_section" class="card engine-section">
+      <div class="form-group">
+        <label>DeepL API プラン</label>
+        <div class="radio-group">
+          <label>
+            <input type="radio" name="deepl_type" value="free" checked>
+            <span>API Free（api-free.deepl.com）</span>
+          </label>
+          <label>
+            <input type="radio" name="deepl_type" value="pro">
+            <span>API Pro（api.deepl.com）</span>
+          </label>
+        </div>
+      </div>
+      <div class="form-group" style="margin-bottom: 0;">
+        <label for="deepl_auth">DeepL API キー</label>
+        <input type="password" id="deepl_auth" placeholder="キー本体のみ" autocomplete="off">
+        <p class="sub-label" style="margin-top:6px;line-height:1.4;color:var(--text-muted);">
+          キー文字列だけを入力してください。<code>Authorization:</code> や <code>DeepL-Auth-Key</code> は不要です。
+          ヘッダー全文を貼った場合はキー部分だけが保存されます（形式が不正なときはエラー表示）。
+        </p>
+      </div>
+    </div>
+
+    <!-- 翻訳スタイル（ペルソナ） -->
+    <div class="form-group">
+      <label for="style">サウスパーク翻訳スタイル</label>
+      <select id="style">
+        <option value="simple" selected>✨ シンプル日本語字幕（通常・推奨）</option>
+        <option value="kotera">🇯🇵 小寺陽子・桑原あつし節（実験・キャラ再現）</option>
+        <option value="extreme">🔥 超過激・無修正ネットスラングモード</option>
+        <option value="literal">📖 直訳・英語学習重視モード</option>
+      </select>
+      <span class="sub-label">内部値 kotera。Gemini 向けキャラ口調・固有名詞表（simple / extreme / literal とは別プロンプト）</span>
+    </div>
+
+    <!-- 字幕表示形式 & フォントサイズ (2カラム) -->
+    <div class="form-row-2col">
+      <div>
+        <label for="display_mode">字幕表示形式</label>
+        <select id="display_mode">
+          <option value="japanese_only" selected>日本語のみ</option>
+          <option value="bilingual">二重字幕 (英＋日)</option>
+          <option value="english_only">英語のみ</option>
+        </select>
+      </div>
+      <div>
+        <label for="font_size">フォントサイズ</label>
+        <select id="font_size">
+          <option value="small">小 (控えめ)</option>
+          <option value="medium" selected>標準</option>
+          <option value="large">大 (見やすい)</option>
+        </select>
+      </div>
+    </div>
+
+    <!-- 通知バッジ設定 -->
+    <div class="form-group">
+      <label style="display: flex; align-items: center; gap: 8px; font-weight: normal; cursor: pointer;">
+        <input type="checkbox" id="show_notifications">
+        <span>翻訳中の進捗ポップアップを表示する</span>
+      </label>
+      <span class="sub-label">※OFF推奨：画面のチラつきを防ぎ静かに字幕を先読みします</span>
+    </div>
+
+    <!-- ケニーのセリフマスク。話者として判定できた発話をすべて対象にする -->
+    <div class="form-group">
+      <label style="display: flex; align-items: center; gap: 8px; font-weight: normal; cursor: pointer;">
+        <input type="checkbox" id="mask_kenny_mumble" checked>
+        <span>ケニーのセリフをマスク化する</span>
+      </label>
+      <span class="sub-label">話者としてケニーと判定できた発話は、すべて「(もごもご…)」と表示します。判定できない発話はマスクしません。表示だけの処理で、保存済みの翻訳は変えません。</span>
+    </div>
+
+  <div class="form-group">
+      <label style="display: flex; align-items: center; gap: 8px; font-weight: normal; cursor: pointer;">
+        <input type="checkbox" id="context_translation_enabled">
+        <span>文脈翻訳を試験的に使う（参照のみの前後文脈）</span>
+      </label>
+      <span class="sub-label">初期はOFF。ONにすると対象 cue のみ訳し、前後の原文はプロンプトに参照として渡します。ON/OFFでキャッシュは分離されます。</span>
+    </div>
+
+    <!-- ボタングループ -->
+    <div class="button-row">
+      <button type="button" id="btn_test" class="btn-secondary">接続テスト</button>
+      <button type="button" id="btn_save" class="btn-primary">設定を保存</button>
+    </div>
+
+    <div id="status_message"></div>
+
+    <div class="footer-tools">
+      <span>公式スタジオ視聴時に自動翻訳</span>
+      <button type="button" id="btn_clear_cache" class="btn-text">字幕キャッシュ削除</button>
+    </div>
+
+  </form>
+
+  <script src="gemini_model_selector.js"></script>
+  <script src="gemini_standard_model.js"></script>
+  <script src="deepl_client.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

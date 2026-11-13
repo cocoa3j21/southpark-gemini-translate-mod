@@ -1,0 +1,49 @@
+{
+  "schema": "sp_official_cue_dump_v1",
+  "episodePath": "/episodes/44i3y3/south-park-tom-s-rhinoplasty-season-1-ep-11",
+  "note": "公式全文ではない。診断・視聴で共有済みの数 cue のみ（分析パイプライン検証用）",
+  "tracks": [
+    {
+      "index": 0,
+      "kind": "subtitles",
+      "label": "American English",
+      "language": "en",
+      "mode": "hidden",
+      "cueCount": 4,
+      "cues": [
+        {
+          "id": null,
+          "start": 34.8,
+          "end": 36.0,
+          "text": "Stan, you know",
+          "voice": null,
+          "vTags": []
+        },
+        {
+          "id": null,
+          "start": 39.0,
+          "end": 41.0,
+          "text": "We should go on a cruise or something.",
+          "voice": null,
+          "vTags": []
+        },
+        {
+          "id": null,
+          "start": 120.0,
+          "end": 122.0,
+          "text": "See? She liked my present the best!",
+          "voice": null,
+          "vTags": []
+        },
+        {
+          "id": null,
+          "start": 150.0,
+          "end": 152.0,
+          "text": "So you're all right?",
+          "voice": null,
+          "vTags": []
+        }
+      ]
+    }
+  ]
+}

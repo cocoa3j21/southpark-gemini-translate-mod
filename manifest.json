@@ -1,0 +1,59 @@
+{
+  "manifest_version": 3,
+  "name": "South Park AI Translate (Mod版)",
+  "version": "2.2.4",
+  "description": "サウスパーク公式動画をGemini AIで日本版公式（小寺陽子・桑原あつし節）風に自動翻訳するChrome拡張機能",
+  "icons": {
+    "16": "static/icon16.png",
+    "48": "static/icon48.png",
+    "128": "static/icon128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "static/icon16.png",
+      "48": "static/icon48.png",
+      "128": "static/icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "https://generativelanguage.googleapis.com/*",
+    "https://api-free.deepl.com/*",
+    "https://api.deepl.com/*",
+    "https://*.southparkstudios.com/*",
+    "https://southparkstudios.com/*",
+    "https://*.cc.com/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.southparkstudios.com/*",
+        "https://southparkstudios.com/*",
+        "https://*.cc.com/*"
+      ],
+      "run_at": "document_idle",
+      "js": [
+        "gemini_model_selector.js",
+        "gemini_send_pace.js",
+        "gemini_standard_model.js",
+        "translation_revision.js",
+        "batch_response_contract.js",
+        "context_translation_plan.js",
+        "translation_lookup_key.js",
+        "bracket_speaker.js",
+        "character_name_glossary.js",
+        "vocal_stage_display.js",
+        "content.js"
+      ],
+      "css": [
+        "content.css"
+      ]
+    }
+  ]
+}

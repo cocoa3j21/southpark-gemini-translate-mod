@@ -1,0 +1,36 @@
+# === 秘密情報 ===
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+secrets.json
+credentials.json
+
+# === 依存関係 ===
+node_modules/
+bower_components/
+
+# === ログ・一時ファイル ===
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+
+# === キャッシュ・ビルド成果物 ===
+.cache/
+dist/
+build/
+out/
+coverage/
+
+# === OS 固有ファイル ===
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# === ローカル分析成果物（再配布不可の可能性があるため除外） ===
+# local-analysis/.gitignore が "*" で全除外している方針に合わせる
+local-analysis/
