@@ -376,8 +376,9 @@
       return { ...base, kind: "auth_failure", isRetryable: false };
     }
 
-    if (st === 404 || lower.includes("not found") || lower.includes("is not found for api version")) {
+    if (st === 404) {
       // 404 NOT_FOUND（モデル利用不可）は恒久的。unavailableModels に入れ、別モデルへ進み再試行しない。
+      // メッセージに "not found" を含むだけでは永久扱いにしない（503 等の本文誤判定を防ぐ）。
       return {
         ...base,
         kind: "model_inaccessible",

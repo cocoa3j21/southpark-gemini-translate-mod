@@ -36,6 +36,27 @@ test("1. 404 NOT_FOUND は model_inaccessible・永久扱い・再試行不可",
   assert.strictEqual(cls.isRetryable, false);
 });
 
+test("1b. 503 で本文に \"not found\" を含んでも server_error（永久扱いにしない）", () => {
+  const cls = sel.classifyGeminiHttpError(
+    503,
+    '{"error":{"status":"UNAVAILABLE","message":"model not found due to high demand"}}'
+  );
+  assert.strictEqual(cls.kind, "server_error");
+  assert.strictEqual(cls.switchable, true);
+  assert.strictEqual(cls.permanentUnavailable, undefined);
+  assert.strictEqual(cls.isRetryable, true);
+});
+
+test("1c. 404 は従来どおり permanentUnavailable（本文に not found が無くても）", () => {
+  const cls = sel.classifyGeminiHttpError(
+    404,
+    '{"error":{"code":404,"status":"NOT_FOUND","message":"unavailable"}}'
+  );
+  assert.strictEqual(cls.kind, "model_inaccessible");
+  assert.strictEqual(cls.permanentUnavailable, true);
+  assert.strictEqual(cls.isRetryable, false);
+});
+
 test("2. 許可リストに gemini-3.5-flash-lite が入り、gemini-2.5-flash-lite は入らない", () => {
   const ids = sel.candidateIdsInOrder();
   assert.ok(ids.includes("gemini-3.5-flash-lite"));
