@@ -34,3 +34,6 @@ desktop.ini
 # === ローカル分析成果物（再配布不可の可能性があるため除外） ===
 # local-analysis/.gitignore が "*" で全除外している方針に合わせる
 local-analysis/
+
+# rollback recovery staging (kept on disk, archived to Y:/)
+recovery_staging_*/
