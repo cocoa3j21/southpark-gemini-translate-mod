@@ -244,6 +244,243 @@ const lineKey = (id) => "cue" + SEP + id + SEP + "10" + SEP + "12" + SEP + "" + 
   });
 
 
+  await test("11. 冪等性: 適用後に再実行すると除去候補ゼロ・書き込みゼロ", async () => {
+    const kA = keyFor("/ep/p11", MODEL_A);
+    const kB = keyFor("/ep/p11", MODEL_B);
+    resetStore([
+      [kA, payloadFor(MODEL_A, [["s1", "訳一"], ["s2", "訳二"], ["s3", "訳三"]])],
+      [kB, payloadFor(MODEL_B, [["s1", "訳一"], ["s2", "訳二"], ["s4", "固有訳"]])]
+    ]);
+    const first = await prune({ apply: true, liveModel: MODEL_A });
+    assert.strictEqual(first.prunableEntries, 2, "1回目の除去数不正: " + first.prunableEntries);
+    assert.deepStrictEqual(first.rewrittenKeys, [kB]);
+    assert.strictEqual(first.removedKeys.length, 0);
+
+    writes.set = 0;
+    writes.remove = 0;
+    writes.setKeys = [];
+    writes.removedKeys = [];
+    const second = await prune({ apply: true, liveModel: MODEL_A });
+    assert.strictEqual(second.prunableEntries, 0, "冪等でなく 2 回目で " + second.prunableEntries + " 件消す");
+    assert.strictEqual(second.rewrittenKeys.length, 0, "2回目で書き換えた");
+    assert.strictEqual(second.removedKeys.length, 0, "2回目で削除した");
+    assert.strictEqual(writes.set + writes.remove, 0, "2回目で storage を触った");
+    // 固有訳と primary は不変
+    assert.strictEqual(store[kB].lines[lineKey("s4")].trans, "固有訳");
+    assert.strictEqual(Object.keys(store[kA].lines).length, 3);
+  });
+
+  await test("12. primary(live) 桶は常に不変で、消した訳は primary に残る", async () => {
+    const kA = keyFor("/ep/p12", MODEL_A);
+    const kB = keyFor("/ep/p12", MODEL_B);
+    const kC = keyFor("/ep/p12", "gemini-2.5-flash-lite");
+    resetStore([
+      [kA, payloadFor(MODEL_A, [["s1", "訳一"], ["s2", "訳二"]])],
+      [kB, payloadFor(MODEL_B, [["s1", "訳一"], ["s5", "B固有"]])],
+      [kC, payloadFor("gemini-2.5-flash-lite", [["s2", "訳二"]])]
+    ]);
+    const r = await prune({ apply: true, liveModel: MODEL_A });
+    assert.strictEqual(r.prunableEntries, 2, "除去数=" + r.prunableEntries);
+    assert.strictEqual(r.removedKeys.length, 1, "空になった桶を消していない: " + JSON.stringify(r.removedKeys));
+    assert.deepStrictEqual(r.removedKeys, [kC]);
+    assert.strictEqual(store[kC], undefined, "kC が消えていない");
+    assert.strictEqual(r.rewrittenKeys.length, 1);
+    assert.ok(r.rewrittenKeys.indexOf(kA) < 0, "primary(live) を書き換えた");
+    assert.strictEqual(store[kA].lines[lineKey("s1")].trans, "訳一");
+    assert.strictEqual(store[kA].lines[lineKey("s2")].trans, "訳二");
+    // 削除した各行の訳文は primary に必ず存在（＝情報の種類は失わない）
+    assert.strictEqual(store[kB].lines[lineKey("s1")], undefined);
+    assert.strictEqual(store[kB].lines[lineKey("s5")].trans, "B固有");
+    assert.strictEqual(r.variantKeptEntries >= 1, true, "variant を数えていない");
+  });
+
+  await test("13. 訳が全て違う桶は apply:true でも一切触れない", async () => {
+    const kA = keyFor("/ep/p13", MODEL_A);
+    const kB = keyFor("/ep/p13", MODEL_B);
+    resetStore([
+      [kA, payloadFor(MODEL_A, [["s1", "訳一"], ["s2", "訳二"]])],
+      [kB, payloadFor(MODEL_B, [["s1", "Bの言い回し"], ["s2", "別の訳"]])]
+    ]);
+    const r = await prune({ apply: true, liveModel: MODEL_A });
+    assert.strictEqual(r.prunableEntries, 0, "訳が違う行を除去対象にした");
+    assert.strictEqual(r.emptiedBuckets, 0);
+    assert.strictEqual(writes.set + writes.remove, 0, "書き込んだ");
+    assert.strictEqual(Object.keys(store[kB].lines).length, 2);
+    assert.ok(r.notes.some((n) => String(n).indexOf("除去候補ゼロ") >= 0), JSON.stringify(r.notes));
+  });
+
+  await test("14. prunableBytes は UTF-8 バイト基準（capture と同じ単位）", async () => {
+    const kA = keyFor("/ep/p14", MODEL_A);
+    const kB = keyFor("/ep/p14", MODEL_B);
+    // 日本語訳（1字=UTF-8 3バイト）なら chars 基準より大きくないといけない
+    const jp = (n) => "日本語の字幕訳文その" + n;
+    resetStore([
+      [kA, payloadFor(MODEL_A, [["s1", jp(1)], ["s2", jp(2)]])],
+      [kB, payloadFor(MODEL_B, [["s1", jp(1)], ["s2", jp(2)]])]
+    ]);
+    const r = await prune({ liveModel: MODEL_A });
+    assert.strictEqual(r.prunableEntries, 2);
+    assert.ok(r.prunableBytes > 0, "bytes が無い");
+    assert.strictEqual(r.prunableBytesUnit, "utf8", "単位が宣言されていない");
+    const SEP2 = "\x1e";
+    const oneKey = ["cue", "s1", "10", "12", "", "0"].join(SEP2);
+    const charsPerRow = oneKey.length + JSON.stringify({ trans: jp(1) }).length;
+    assert.ok(
+      r.prunableBytes > charsPerRow * 2,
+      "UTF-8 基準になっていない: bytes=" + r.prunableBytes + " chars/行=" + charsPerRow
+    );
+  });
+
+
+
+  // ===== 独立レビュー（2026-11-28）で開いた F1/F2/Q2 を固定するテスト =====
+
+  function payloadRaw(model, entries) {
+    const lines = {};
+    for (const [id, row] of entries) lines[lineKey(id)] = row;
+    return { __format: "cue_v2", __revision: 11, __engine: "gemini", __model: model, lines };
+  }
+
+  await test("15. F2: live 不明（liveModel:''）なら apply:true でも一切書き込まない", async () => {
+    const kA = keyFor("/ep/p15", MODEL_A);
+    const kB = keyFor("/ep/p15", MODEL_B);
+    resetStore([
+      [kA, payloadFor(MODEL_A, [["s1", "訳一"], ["s2", "訳二"]])],
+      [kB, payloadFor(MODEL_B, [["s1", "訳一"], ["s2", "訳二"]])]
+    ]);
+    const r = await prune({ apply: true, liveModel: "" });
+    assert.strictEqual(r.applied, false, "live 不明で apply が効いている");
+    assert.strictEqual(r.liveSource, "unknown", "liveSource が unknown でない: " + r.liveSource);
+    assert.strictEqual(r.liveModelUsed, null, "liveModelUsed が null でない");
+    assert.strictEqual(r.prunableEntries, 2, "提案自体は出るはず");
+    assert.strictEqual(writes.set + writes.remove, 0, "live 不明で storage を触った");
+    assert.ok(store[kB], "live 不明で桶が消えた");
+    assert.ok(
+      r.notes.some((n) => String(n).indexOf("live 桶を特定できない") >= 0),
+      JSON.stringify(r.notes)
+    );
+  });
+
+  await test("16. F2: liveCacheKeys の桶は primary でなくても絶対に触らない", async () => {
+    const kA = keyFor("/ep/p16", MODEL_A);
+    const kB = keyFor("/ep/p16", MODEL_B);
+    resetStore([
+      [kA, payloadFor(MODEL_A, [["s1", "訳一"], ["s2", "訳二"], ["s3", "訳三"]])],
+      [kB, payloadFor(MODEL_B, [["s1", "訳一"], ["s2", "訳二"]])]
+    ]);
+    const r = await prune({ apply: true, liveCacheKeys: [kA, kB] });
+    assert.strictEqual(r.liveSource, "liveCacheKeys");
+    assert.strictEqual(r.groups.length, 0, "live 桶をグループに含めた: " + JSON.stringify(r.groups));
+    assert.strictEqual(r.prunableEntries, 0, "live 同士を整理した: " + r.prunableEntries);
+    assert.strictEqual(writes.set + writes.remove, 0, "live 桶へ書き込んだ");
+    assert.ok(store[kB], "live 桶が消えた");
+
+    // 対照: kB を live から外すと kB 側が整理される
+    const r2 = await prune({ apply: true, liveCacheKeys: [kA] });
+    assert.strictEqual(r2.groups[0].primaryIsLive, true, "live が primary でない");
+    assert.strictEqual(r2.prunableEntries, 2, "非 live 桶が整理されていない: " + r2.prunableEntries);
+    assert.strictEqual(store[kB], undefined, "非 live 桶が消えない");
+  });
+
+  await test("17. Q2: 訳が同一でも orig（原文）が違う行は除去しない", async () => {
+    const kA = keyFor("/ep/p17", MODEL_A);
+    const kB = keyFor("/ep/p17", MODEL_B);
+    resetStore([
+      [
+        kA,
+        payloadRaw(MODEL_A, [
+          ["s1", { trans: "同じ訳", orig: "Hello there" }],
+          ["s2", { trans: "同じ訳2", orig: "General" }]
+        ])
+      ],
+      [
+        kB,
+        payloadRaw(MODEL_B, [
+          ["s1", { trans: "同じ訳", orig: "Hello, there!" }],
+          ["s2", { trans: "同じ訳2", orig: "General" }]
+        ])
+      ]
+    ]);
+    const r = await prune({ apply: true, liveModel: MODEL_A });
+    assert.strictEqual(r.prunableEntries, 1, "orig 違いを除去対象にした: " + r.prunableEntries);
+    assert.strictEqual(r.variantKeptEntries, 1, "orig 違いが variant に計上されていない");
+    assert.strictEqual(store[kB].lines[lineKey("s1")].orig, "Hello, there!", "orig 違いの行が消えた");
+    assert.strictEqual(store[kB].lines[lineKey("s2")], undefined, "同一行が除去されていない");
+  });
+
+  await test("18. F1: apply 中に対側が保存した行は消えない（lost-update 防止）", async () => {
+    const kA = keyFor("/ep/p18", MODEL_A);
+    const kB = keyFor("/ep/p18", MODEL_B);
+    resetStore([
+      [kA, payloadFor(MODEL_A, [["s1", "訳一"], ["s2", "訳二"]])],
+      [kB, payloadFor(MODEL_B, [["s1", "訳一"], ["s2", "訳二"]])]
+    ]);
+    /** 走査後・書き込み直前に、対側が kB へ「新行 s9」を追加し s2 の訳を上書きした想定 */
+    const origGet = global.chrome.storage.local.get;
+    global.chrome.storage.local.get = async (key) => {
+      const base = await origGet(key);
+      if (key === kB && base && base[kB]) {
+        const tampered = JSON.parse(JSON.stringify(base[kB]));
+        tampered.lines[lineKey("s9")] = { trans: "対側が保存した新しい訳" };
+        tampered.lines[lineKey("s2")] = { trans: "対側が書き換えた言い回し" };
+        return { [kB]: tampered };
+      }
+      return base;
+    };
+    let r;
+    try {
+      r = await prune({ apply: true, liveModel: MODEL_A });
+    } finally {
+      global.chrome.storage.local.get = origGet;
+    }
+    assert.strictEqual(r.raceAdjusted, 1, "書き換わった行を拾えていない: " + r.raceAdjusted);
+    assert.strictEqual(r.appliedEntries, 1, "実適用数が不正: " + r.appliedEntries);
+    assert.strictEqual(r.rewrittenKeys.length, 1, "set で残すべきなのに削除扱い");
+    assert.strictEqual(r.removedKeys.length, 0, "対側の新行ごと桶を削除した");
+    const after = store[kB].lines;
+    assert.strictEqual(after[lineKey("s9")].trans, "対側が保存した新しい訳", "新行が消えた（lost-update）");
+    assert.strictEqual(after[lineKey("s2")].trans, "対側が書き換えた言い回し", "上書き後の訳が消えた");
+    assert.strictEqual(after[lineKey("s1")], undefined, "同一訳が除去されていない");
+    assert.ok(
+      r.notes.some((n) => String(n).indexOf("再読込みで取りやめ 1 行") >= 0),
+      JSON.stringify(r.notes)
+    );
+  });
+
+  await test("19. F1: apply 中に桶が消えていたら再作成しない", async () => {
+    const kA = keyFor("/ep/p19", MODEL_A);
+    const kB = keyFor("/ep/p19", MODEL_B);
+    resetStore([
+      [kA, payloadFor(MODEL_A, [["s1", "訳一"], ["s2", "訳二"]])],
+      [kB, payloadFor(MODEL_B, [["s1", "訳一"], ["s2", "訳二"]])]
+    ]);
+    /** 走査後に kB が消えた（＝他で削除された）状態を再現 */
+    const origGet = global.chrome.storage.local.get;
+    global.chrome.storage.local.get = async (key) => {
+      const base = await origGet(key);
+      if (key === kB) {
+        delete store[kB];
+        return {};
+      }
+      return base;
+    };
+    let r;
+    try {
+      r = await prune({ apply: true, liveModel: MODEL_A });
+    } finally {
+      global.chrome.storage.local.get = origGet;
+    }
+    assert.strictEqual(r.skippedVanished, 1, "消えた桶を検知していない: " + r.skippedVanished);
+    assert.strictEqual(r.rewrittenKeys.length, 0, "消えた桶を書き戻した");
+    assert.strictEqual(store[kB], undefined, "消えた桶を再作成した");
+    assert.strictEqual(writes.set, 0, "set が呼ばれた");
+    assert.ok(
+      r.notes.some((n) => String(n).indexOf("skipped(vanished)") >= 0),
+      JSON.stringify(r.notes)
+    );
+  });
+
+
   console.log(`\n${passed} tests passed.`);
   process.exit(0);
 })().catch((e) => {

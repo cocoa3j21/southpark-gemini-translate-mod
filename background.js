@@ -187,6 +187,39 @@ async function logModelSwitchDiag(prevId, nextId, reason) {
 const STORAGE_LOCAL_QUOTA_BYTES = 10 * 1024 * 1024;
 
 /**
+ * 文章の長さを 3 単位で測る。
+ * Chrome の storage.local の quota 単位は実装依存なので、`JSON.stringify(...).length`
+ * （＝UTF-16 code unit 数）を「バイト」と誤用すると、日本語訳で過大にも過小にもなり得る。
+ * 実測値は `getBytesInUse` に従い、ここでは比較の目安として 3 種を並べる。
+ * @returns {{chars:number, utf8:number, utf16:number}}
+ */
+function measureTextUnits(s) {
+  const str = s == null ? "" : String(s);
+  let utf8 = 0;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    if (c < 0x80) utf8 += 1;
+    else if (c < 0x800) utf8 += 2;
+    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length &&
+             str.charCodeAt(i + 1) >= 0xdc00 && str.charCodeAt(i + 1) <= 0xdfff) {
+      utf8 += 4;
+      i++;
+    } else {
+      utf8 += 3;
+    }
+  }
+  return { chars: str.length, utf8, utf16: str.length * 2 };
+}
+
+function stringifySafe(v) {
+  try {
+    return JSON.stringify(v);
+  } catch (e) {
+    return "";
+  }
+}
+
+/**
  * 桶キー `sp_cache_r{rev}_{encPath}_{engine}_{encModel}_{style}_{ctx}` を構成に戻す。
  * path は encodeURIComponent 済みで "_" を含む可能性があるため、
  * 形が確定している末尾（ctx / style / engine）から逆向きに切り出す。
@@ -329,29 +362,54 @@ function classifyLineKeyVariants(lineKeys, transOf) {
  * 圧迫し、保存失敗 → リロードで訳が消える事故の遠因になる。
  *
  * 安全性:
- *  - primary（live モデルの桶、無ければ持行数の多い桶）は**絶対に触らない**
- *  - 除去対象は **訳文（trans）が同一の行だけ**。訳が違う行＝別モデルの言い回しは保持し、
- *    apply:true でも消さない
+ *  - primary は **live 桶（liveCacheKeys / liveModel で特定）**。live がグループに無い場合のみ
+ *    持行数の多い桶が primary になる（＝そのグループの桶はどれも live でない）
+ *  - **live 桶は primary でなくても絶対に触らない**（stale 側から除外）
+ *  - live が特定できない（`liveModel: ""` 宣言かつ liveCacheKeys 無し）場合は
+ *    **apply:true でも書き込まない**（dry-run の提案のみ返す）
+ *  - 除去対象は **訳文（trans）が同一かつ原文（orig）も同一の行だけ**。
+ *    訳が違う／原文が違う行は apply:true でも消さない（orig 差は strict matching を壊すため）
  *  - 空になる桶だけキーごと削除する。非 cue_v2 / キー解釈不能（legacy）は対象外
  *  - apply が false の間はこの関数は一切書き込まない
+ *  - **apply 時は桶を再読して削除集合を再検証する**（content 側の 1 秒デバウンス保存との
+ *    lost-update 競合を避け、後から保存された訳を消さない）
  *
- * @param {{apply?: boolean, liveModel?: string, limitGroups?: number}} opts
- * @returns {Promise<object>} 実行計画（apply===false は提案のみ）
+ * @param {{apply?: boolean, liveModel?: string, liveCacheKeys?: string[], limitGroups?: number}} opts
+ *   liveModel: 現行モデルトークン。`""` を渡すと「live 不明」を明示宣言＝書き込み中止。
+ *   liveCacheKeys: 現行セッションが実際に読む桶キー。**最も強い live 根拠**（SW runtime の
+ *     getActiveModelId は既定 Lite を返しタブの実セッションと限らないため、運用ではこちらを渡す）
+ * @returns {Promise<object>} 実行計画（apply が効いた場合のみ applied=true と実適用数を返す）
  */
 async function spgtPruneStaleBuckets(opts) {
   const o = opts || {};
-  const apply = o.apply === true;
+  /**
+   * applied は後段で確定する（liveModel が不明な場合は apply:true でも書き込みを中止するため、
+   * ここでは「希望」を保持するだけにする）。
+   */
+  const wantApply = o.apply === true;
   const res = {
     ok: true,
     at: new Date().toISOString(),
-    applied: apply,
+    applied: wantApply,
     scannedBuckets: 0,
     groupsInMulti: 0,
     bucketsInMulti: 0,
     prunableEntries: 0,
     prunableBytes: 0,
+    /** prunableBytes の単位宣言（旧データは chars 基準だったため名前で自己申告する） */
+    prunableBytesUnit: "utf8",
     variantKeptEntries: 0,
     emptiedBuckets: 0,
+    /** 実際に適用した行数（apply 時の再検証で減ることがある） */
+    appliedEntries: 0,
+    /** 桶の再読込みで「今はもう削除してよい条件を満たさなくなった」行数（F1 対策の稼働証明） */
+    raceAdjusted: 0,
+    /** apply 中に対側から消えていた桶の数（F1: 全書きで復活させない） */
+    skippedVanished: 0,
+    /** live 判定の来源: liveCacheKeys / liveModel(opts) / runtime / unknown */
+    liveSource: null,
+    liveModelUsed: null,
+    liveCacheKeysUsed: [],
     removedKeys: [],
     rewrittenKeys: [],
     groups: [],
@@ -415,9 +473,50 @@ async function spgtPruneStaleBuckets(opts) {
     );
   }
 
-  const liveModel = typeof o.liveModel === "string" && o.liveModel
-    ? o.liveModel
-    : (spModelSel ? spModelSel.getActiveModelId(geminiRuntime) : null);
+  /**
+   * live（現在 表示に使われている桶）の特定。
+   *  - `opts.liveCacheKeys`: 呼び出し側（content / tab）が実際に使っている桶キー。**最も強い根拠**
+   *  - `opts.liveModel` / SW runtime: モデルトークンからの推定。halt 中・ runtime 未ロードでは null
+   *  - live が「不明」のときはどれが live か決められないため **書き込みを中止**する（F2 の実害を潰す）
+   *  - live が既知でグループ内に無いケースは安全（＝そのグループの桶はどれも live でない）
+   */
+  const liveKeys = new Set(
+    (Array.isArray(o.liveCacheKeys) ? o.liveCacheKeys : [])
+      .map((k) => String(k || ""))
+      .filter((k) => k.indexOf("sp_cache_r") === 0)
+  );
+  const modelFromOpts = typeof o.liveModel === "string" && o.liveModel ? o.liveModel : null;
+  /**
+   * `liveModel: ""` は「live が不明である」ことを**明示宣言**する（runtime 照会へフォールバックしない）。
+   * runtime の getActiveModelId は既定 Lite を返すことがあり、**タブの実セッションと限らない**ため、
+   * 運用側が「不明」と判定できる経路が必要になる（実測 2026-11-28: 遊 runtime で "gemini-flash-lite-latest"）。
+   */
+  const liveUnknownDeclared = o.liveModel === "";
+  const runtimeModel = !modelFromOpts && !liveUnknownDeclared && spModelSel
+    ? spModelSel.getActiveModelId(geminiRuntime)
+    : null;
+  const liveModel = modelFromOpts || runtimeModel || null;
+  const liveKnown = liveKeys.size > 0 || !!liveModel;
+  res.liveModelUsed = liveModel;
+  res.liveCacheKeysUsed = Array.from(liveKeys);
+  res.liveSource = liveKeys.size
+    ? "liveCacheKeys"
+    : liveModel
+      ? (modelFromOpts ? "opts.liveModel" : "runtime")
+      : "unknown";
+
+  const apply = wantApply && liveKnown;
+  res.applied = apply;
+  if (wantApply && !liveKnown) {
+    res.notes.push(
+      "live 桶を特定できない（liveModel が halt 中/未取得で liveCacheKeys も無し）ため " +
+      "書き込みを中止しました。dry-run の提案のみ。`{ liveCacheKeys: [現行の桶キー] }` を渡してください"
+    );
+  }
+
+  /** どちらが live かを判定する共通式（キー指定をモデル指定より優先） */
+  const isLiveRow = (r) => liveKeys.has(r.key) || (!!liveModel && r.model === liveModel);
+
   const limit = typeof o.limitGroups === "number" ? o.limitGroups : 40;
   const multi = Array.from(groups.values()).filter((rows) => rows.length >= 2);
   res.groupsInMulti = multi.length;
@@ -425,8 +524,8 @@ async function spgtPruneStaleBuckets(opts) {
 
   for (const rows of multi.slice(0, limit)) {
     const sorted = rows.slice().sort((a, b) => {
-      const la = liveModel && a.model === liveModel ? 1 : 0;
-      const lb = liveModel && b.model === liveModel ? 1 : 0;
+      const la = isLiveRow(a) ? 1 : 0;
+      const lb = isLiveRow(b) ? 1 : 0;
       if (la !== lb) return lb - la;
       if (b.entries !== a.entries) return b.entries - a.entries;
       return a.key < b.key ? -1 : 1;
@@ -440,11 +539,15 @@ async function spgtPruneStaleBuckets(opts) {
       ctx: primary.shape.ctx,
       rev: primary.shape.rev,
       primaryModel: primary.model,
-      primaryIsLive: !!(liveModel && primary.model === liveModel),
+      primaryIsLive: isLiveRow(primary),
+      /** このグループに含まれる live 桶（F2: primary 以外に live があれば stale から除外される） */
+      liveKeysInGroup: rows.filter(isLiveRow).map((r) => r.key),
       stale: []
     };
 
     for (const row of sorted.slice(1)) {
+      /** 防御: live 桶は primary に選ばれなくても絶対に触らない */
+      if (isLiveRow(row)) continue;
       const dropKeys = [];
       let variant = 0;
       for (const lineKey of Object.keys(row.payload.lines)) {
@@ -452,14 +555,25 @@ async function spgtPruneStaleBuckets(opts) {
         const theirs = Object.prototype.hasOwnProperty.call(primaryLines, lineKey) ? primaryLines[lineKey] : null;
         const myTrans = mine && typeof mine.trans === "string" ? mine.trans : "";
         const theirTrans = theirs && typeof theirs.trans === "string" ? theirs.trans : "";
-        if (myTrans && theirTrans && myTrans === theirTrans) dropKeys.push(lineKey);
+        /**
+         * 削除は「訳が同一」かつ「原文も同一（どちらも欠落も含む）」のみ。
+         * start/end/speaker は lineKey そのものなので不一致は構造上ありえないが、
+         * orig はキー外なので違うと strict matching（batch_response_contract.js:60-62）が
+         * 弾き、その桶へ戻した時に字幕が落ちる（Q2 で見つかった実穴）。
+         */
+        const myOrig = mine && typeof mine.orig === "string" ? mine.orig : null;
+        const theirOrig = theirs && typeof theirs.orig === "string" ? theirs.orig : null;
+        if (myTrans && theirTrans && myTrans === theirTrans && myOrig === theirOrig) dropKeys.push(lineKey);
         else variant++;
       }
       res.variantKeptEntries += variant;
       if (!dropKeys.length) continue;
 
       let bytes = 0;
-      for (const k of dropKeys) bytes += k.length + JSON.stringify(row.payload.lines[k] || {}).length;
+      for (const k of dropKeys) {
+        /** capture と同じ単位（UTF-8 バイト）で測る。chars 基準だと日本語訳で過小になる */
+        bytes += measureTextUnits(k + stringifySafe(row.payload.lines[k] || "")).utf8;
+      }
       res.prunableEntries += dropKeys.length;
       res.prunableBytes += bytes;
       const becomesEmpty = dropKeys.length === row.entries;
@@ -477,18 +591,56 @@ async function spgtPruneStaleBuckets(opts) {
 
       if (!apply) continue;
       try {
-        if (becomesEmpty) {
+        /**
+         * F1: ここまでの走査中に、対側（content.js の 1 秒デバウンス保存 `content.js:3234`）が
+         * 同じ桶へ書き込んでいる可能性がある。古いスナップショットをそのまま set/remove すると
+         * **後から保存された訳を消す**ため、書く直前に桶を再読して削除集合を再検証する。
+         */
+        const freshWrap = (await chrome.storage.local.get(row.key)) || {};
+        const fresh = freshWrap[row.key];
+        if (!fresh || typeof fresh !== "object" || !fresh.lines || typeof fresh.lines !== "object") {
+          res.skippedVanished++;
+          res.notes.push(
+            "skipped(vanished) apply 中に桶が消えました: " + String(row.key).slice(0, 48) + "（再作成しません）"
+          );
+          continue;
+        }
+        const freshLines = fresh.lines;
+        const origOf = (v) => (v && typeof v.orig === "string" ? v.orig : null);
+        const transOf = (v) => (v && typeof v.trans === "string" ? v.trans : "");
+        const safeDrop = dropKeys.filter((k) => {
+          if (!Object.prototype.hasOwnProperty.call(freshLines, k)) return false;
+          const now = freshLines[k];
+          const before = row.payload.lines[k];
+          /** 対側が書き換えた行は「同一訳だった」前提が崩れているので触らない */
+          if (transOf(now) !== transOf(before)) return false;
+          if (origOf(now) !== origOf(before)) return false;
+          const base = primaryLines[k];
+          if (!base) return false;
+          return transOf(now) === transOf(base) && origOf(now) === origOf(base);
+        });
+        const adjusted = dropKeys.length - safeDrop.length;
+        if (adjusted > 0) res.raceAdjusted += adjusted;
+        if (!safeDrop.length) {
+          res.notes.push("skipped(race) " + String(row.key).slice(0, 48) + "：apply 中に対側が更新（" + adjusted + " 行）");
+          continue;
+        }
+        /** 空になる判定も再読後の実数で（row.entries は古いスナップショット） */
+        const freshEntryCount = Object.keys(freshLines).length;
+        if (safeDrop.length === freshEntryCount) {
           await chrome.storage.local.remove(row.key);
           res.removedKeys.push(row.key);
+          res.appliedEntries += safeDrop.length;
         } else {
           const kept = {};
-          for (const k of Object.keys(row.payload.lines)) {
-            if (!dropKeys.includes(k)) kept[k] = row.payload.lines[k];
+          for (const k of Object.keys(freshLines)) {
+            if (!safeDrop.includes(k)) kept[k] = freshLines[k];
           }
-          const nextPayload = { ...row.payload, lines: kept };
+          const nextPayload = { ...fresh, lines: kept };
           await chrome.storage.local.set({ [row.key]: nextPayload });
           row.payload = nextPayload;
           res.rewrittenKeys.push(row.key);
+          res.appliedEntries += safeDrop.length;
         }
       } catch (e) {
         res.ok = false;
@@ -506,11 +658,33 @@ async function spgtPruneStaleBuckets(opts) {
       "除去候補 " + res.prunableEntries + " 行 / " + Math.round(res.prunableBytes / 1024) + " KiB、" +
       "空になる桶 " + res.emptiedBuckets + " 個、訳が違い保持 " + res.variantKeptEntries + " 行"
   );
-  if (!apply && res.prunableEntries > 0) {
-    res.notes.push("適用するなら: await spgtPruneStaleBuckets({ apply: true })");
+  if (apply) {
+    res.notes.push(
+      "実適用 " + res.appliedEntries + " 行（桶 " + res.rewrittenKeys.length + " 書換 / " +
+      res.removedKeys.length + " 削除）、再読込みで取りやめ " + res.raceAdjusted + " 行、" +
+      "apply 中に消えた桶 " + res.skippedVanished + " 個"
+    );
+  }
+  /** live 判定の来源を常に開示（不明なら apply していない） */
+  res.notes.push(
+    "live 判定: " + res.liveSource +
+    (res.liveModelUsed ? " / model=" + res.liveModelUsed : "") +
+    (res.liveCacheKeysUsed.length ? " / keys=" + res.liveCacheKeysUsed.length : "") +
+    (liveKnown ? "" : " ＝不明")
+  );
+  if (apply && res.raceAdjusted > 0) {
+    res.notes.push("注: 走査中に対側が桶へ書き込みました（content の 1 秒デバウンス保存）。再検証で消さずに残した行があります");
+  }
+  if (!apply && res.prunableEntries > 0 && liveKnown) {
+    res.notes.push(
+      "適用するなら: await spgtPruneStaleBuckets({ apply: true, liveCacheKeys: [現行セッションの桶キー] })"
+    );
   }
   if (res.prunableEntries === 0 && res.bucketsInMulti > 0) {
-    res.notes.push("除去候補ゼロ＝複数桶だが訳がすべて違う（variant）。整理しても容量は減りません");
+    res.notes.push(
+      "除去候補ゼロ＝複数桶だが、訳が違う／原文が違う／既に整理済みのいずれか（固有行 " +
+      res.variantKeptEntries + " 行が残ります）"
+    );
   }
   return res;
 }
@@ -710,6 +884,7 @@ async function spgtCaptureSubtitleGap(opts) {
     const lines = p.lines && typeof p.lines === "object" ? p.lines : {};
     const model = p.__model || "(model無し)";
     const shape = parseCacheKeyShape(k);
+    const sizeUnits = measureTextUnits(stringifySafe(p));
     const epPath = shape ? shape.path : "(path解析不能)";
     const rev = shape && shape.rev != null ? shape.rev : (p.__revision != null ? p.__revision : null);
     const engine = shape ? shape.engine : (p.__engine || null);
@@ -786,13 +961,10 @@ async function spgtCaptureSubtitleGap(opts) {
       /** cueIdCount と entries の差（同一 cueId の複数キー）*/
       multiKeyCues: multiKey,
       maxKeysPerCue: maxKey,
-      bytes: (() => {
-        try {
-          return JSON.stringify(p).length;
-        } catch (e) {
-          return 0;
-        }
-      })(),
+      /** 計測単位を併記（chars=UTF-16 code unit、utf8/utf16 はバイト数の目安） */
+      bytes: sizeUnits.utf8,
+      chars: sizeUnits.chars,
+      utf16Bytes: sizeUnits.utf16,
       cueIdSample: cueIds.slice(0, CUE_SAMPLE)
     };
   });
@@ -994,6 +1166,59 @@ async function spgtCaptureSubtitleGap(opts) {
     res.cueIdInMultiBucketsNaive - res.cueIdInMultiBucketsByPath
   );
   res.cacheTotalBytes = res.caches.reduce((n, c) => n + c.bytes, 0);
+  res.cacheTotalChars = res.caches.reduce((n, c) => n + (c.chars || 0), 0);
+  res.cacheTotalUtf16 = res.caches.reduce((n, c) => n + (c.utf16Bytes || 0), 0);
+  /**
+   * cacheTotalBytes は名称互換のまま単位を UTF-8 に変更した（旧 capture では chars=UTF-16 code unit）。
+   * 古い capture JSON と数値を比べたときに誤読されないよう、単位を別キーで宣言する。
+   */
+  res.cacheTotalBytesUnit = "utf8";
+
+  /**
+   * storage の内訳。桶（訳キャッシュ）以外に diag ログが効いているかを数える。
+   * 実測 2026-11-28: bytesInUse 6.44 MiB / cache 推定 4.93M chars → 単位が異なるため、
+   * 「桶が何割を占めるか」を同じ単位で出さないと判断を誤る。
+   */
+  const diagLogsUnits = measureTextUnits(stringifySafe(all.sp_diag_logs_v1));
+  const diagCaptureUnits = measureTextUnits(stringifySafe(all.sp_diag_capture_v1));
+  const runtimeUnits = measureTextUnits(stringifySafe(all.sp_gemini_runtime_v1));
+  res.storageFootprint = {
+    bytesInUse: typeof res.storageBytesInUse === "number" ? res.storageBytesInUse : null,
+    cacheUtf8: res.cacheTotalBytes,
+    cacheChars: res.cacheTotalChars,
+    cacheUtf16: res.cacheTotalUtf16,
+    diagLogsUtf8: diagLogsUnits.utf8,
+    diagLogsEntries: (all.sp_diag_logs_v1 && Array.isArray(all.sp_diag_logs_v1.logs)) ? all.sp_diag_logs_v1.logs.length : 0,
+    diagCaptureUtf8: diagCaptureUnits.utf8,
+    runtimeUtf8: runtimeUnits.utf8,
+    /** bytesInUse から既知分を差し引いた残り（設定・その他キー、単位差の誤差を含む） */
+    residualUtf8: Math.max(
+      0,
+      (typeof res.storageBytesInUse === "number" ? res.storageBytesInUse : 0) -
+        (res.cacheTotalBytes + diagLogsUnits.utf8 + diagCaptureUnits.utf8 + runtimeUnits.utf8)
+    )
+  };
+  if (res.storageFootprint.bytesInUse > 0) {
+    const known = res.storageFootprint.cacheUtf8 + res.storageFootprint.diagLogsUtf8 +
+      res.storageFootprint.diagCaptureUtf8 + res.storageFootprint.runtimeUtf8;
+    const cachePct = Math.round((res.storageFootprint.cacheUtf8 / (known || 1)) * 1000) / 10;
+    const diagPct = Math.round(((res.storageFootprint.diagLogsUtf8 + res.storageFootprint.diagCaptureUtf8) / (known || 1)) * 1000) / 10;
+    res.storageFootprint.cacheSharePct = cachePct;
+    res.storageFootprint.diagSharePct = diagPct;
+    res.notes.push(
+      "storage 内訳（UTF-8 換算）: 桶 " + Math.round(res.storageFootprint.cacheUtf8 / 1024) + " KiB（" + cachePct +
+        "%）/ diag ログ " + Math.round((res.storageFootprint.diagLogsUtf8 + res.storageFootprint.diagCaptureUtf8) / 1024) +
+        " KiB（" + diagPct + "%、" + res.storageFootprint.diagLogsEntries + " 件）/ runtime " +
+        Math.round(res.storageFootprint.runtimeUtf8 / 1024) + " KiB。実測 bytesInUse=" +
+        Math.round(res.storageFootprint.bytesInUse / 1024) + " KiB（単位は Chrome 実装依存）"
+    );
+    if (diagPct >= 30) {
+      res.notes.push(
+        "diag ログが占有の " + diagPct + "% を占める。採取を終えるなら sp_diag を OFF にすると" +
+        " storage を最も大きく空けられる（桶の訳ではない）"
+      );
+    }
+  }
 
   /**
    * 実際に読んでいる桶（セッションの cache token）がストレージに実在するか。
@@ -1100,7 +1325,9 @@ async function spgtCaptureSubtitleGap(opts) {
     cueIdCount: c.cueIdCount,
     multiKeyCues: c.multiKeyCues,
     maxKeysPerCue: c.maxKeysPerCue,
-    bytes: c.bytes
+    bytes: c.bytes,
+    chars: c.chars,
+    utf16Bytes: c.utf16Bytes,
   }));
   const cachedCueIds = cachedCueIdAll;
 
@@ -1366,6 +1593,33 @@ async function spgtCaptureSubtitleGap(opts) {
     res.notes.push(
       "cache-fp-prune ログ 0 件かつ多重 lineKey " + res.cueIdMultiKeySameBucket +
         " → まだ保存側が動いていない（拡張の再読込前）か、prune 条件に合っていない"
+    );
+  }
+  /**
+   * 受理済み訳の保存スキップ（レビュー 2026-11-28 派生バグ）。
+   * 従来は無言 return だった経路を stage=pre/post と理由で可視化する。
+   * 「C_受理したが未保存」層の確定に使う（＝訳がメモリにしか無い）。
+   */
+  const saveSkips = byStage["cache-save-skipped-stale-session"] || [];
+  res.cacheSaveSkipped = {
+    events: saveSkips.length,
+    pre: saveSkips.filter((e) => e.phase === "pre").length,
+    post: saveSkips.filter((e) => e.phase === "post").length,
+    droppedEntries: saveSkips.reduce((n, e) => n + (e.droppedEntries || 0), 0),
+    reasons: saveSkips.reduce((m, e) => {
+      const k = e.reason || "unknown";
+      m[k] = (m[k] || 0) + 1;
+      return m;
+    }, {}),
+    last: saveSkips.slice(-2)
+  };
+  if (saveSkips.length) {
+    res.notes.push(
+      "保存スキップ（受理済みだが桶に載らない）" + saveSkips.length + " 件 / 落ちた訳 " +
+      res.cacheSaveSkipped.droppedEntries + " 行。理由: " +
+      Object.keys(res.cacheSaveSkipped.reasons)
+        .map((k) => k + "=" + res.cacheSaveSkipped.reasons[k])
+        .join(" / ")
     );
   }
   if (res.cueIdInMultiBuckets > 0) {
@@ -1643,7 +1897,15 @@ async function spgtCaptureSubtitleGap(opts) {
     "STORAGE   " + JSON.stringify({
       bytesInUse: res.storageBytesInUse == null ? null : res.storageBytesInUse,
       quotaBytes: res.storageQuotaBytes,
-      usedPct: res.storageBytesInUse ? Math.round((res.storageBytesInUse / res.storageQuotaBytes) * 1000) / 10 : null
+      usedPct: res.storageBytesInUse ? Math.round((res.storageBytesInUse / res.storageQuotaBytes) * 1000) / 10 : null,
+      cacheUtf8: res.storageFootprint ? res.storageFootprint.cacheUtf8 : null,
+      cacheChars: res.storageFootprint ? res.storageFootprint.cacheChars : null,
+      diagUtf8: res.storageFootprint
+        ? res.storageFootprint.diagLogsUtf8 + res.storageFootprint.diagCaptureUtf8 : null,
+      diagEntries: res.storageFootprint ? res.storageFootprint.diagLogsEntries : null,
+      cacheSharePct: res.storageFootprint ? res.storageFootprint.cacheSharePct : null,
+      diagSharePct: res.storageFootprint ? res.storageFootprint.diagSharePct : null,
+      residualUtf8: res.storageFootprint ? res.storageFootprint.residualUtf8 : null
     }),
     "LOAD      " + JSON.stringify(res.cacheLoads),
     "REBIND    " + JSON.stringify((res.cacheRebind || []).slice(-4).map((e) => ({
@@ -4352,6 +4614,7 @@ if (typeof module !== "undefined" && module.exports) {
     spgtPruneStaleBuckets,
     parseCacheKeyShape,
     classifyLineKeyVariants,
+    measureTextUnits,
     executeGeminiCallWithSmartFallback,
     ensureGeminiActiveFromList,
     prepareGeminiTranslationGate,

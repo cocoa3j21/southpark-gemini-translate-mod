@@ -24,7 +24,9 @@ global.chrome = {
         for (const k of [].concat(key)) out[k] = store[k];
         return out;
       },
-      set: async (obj) => Object.assign(store, obj)
+      set: async (obj) => Object.assign(store, obj),
+      // Chrome は常に提供するのでモックにも入れる（storage 内訳の分岐を実際に通すため）
+      getBytesInUse: async () => JSON.stringify(store).length
     },
     onChanged: { addListener: () => {} }
   }
@@ -932,6 +934,110 @@ function baseRuntime(halt) {
       JSON.stringify(r20.notes)
     );
   });
+
+  // ---- ケース21: 容量測定の単位（chars / UTF-8 / UTF-16）と storage 内訳 ----
+  test("47. measureTextUnits は ASCII 2・3・4 バイトを正しく数える", () => {
+    assert.deepStrictEqual(bg.measureTextUnits("abc"), { chars: 3, utf8: 3, utf16: 6 });
+    assert.deepStrictEqual(bg.measureTextUnits("あ"), { chars: 1, utf8: 3, utf16: 2 });
+    assert.deepStrictEqual(bg.measureTextUnits("川A"), { chars: 2, utf8: 4, utf16: 4 });
+    assert.deepStrictEqual(bg.measureTextUnits("🙂"), { chars: 2, utf8: 4, utf16: 4 }, "サロゲート");
+    assert.deepStrictEqual(bg.measureTextUnits(null), { chars: 0, utf8: 0, utf16: 0 });
+    assert.deepStrictEqual(bg.measureTextUnits(""), { chars: 0, utf8: 0, utf16: 0 });
+  });
+
+  const jpLines = {};
+  for (let i = 0; i < 20; i++) jpLines["cue" + SEP + "jp" + i + SEP + "1" + SEP + "2" + SEP + "" + SEP + "0"] = { trans: "日本語の訳文その" + i };
+  Object.keys(store).filter((k) => k.indexOf("sp_cache_r") === 0).forEach((k) => delete store[k]);
+  store[keyRev(11, "/ep/jp", MODEL_A, "kotera", "ctx0")] = {
+    __format: "cue_v2", __revision: 11, __engine: "gemini", __model: MODEL_A, lines: jpLines
+  };
+  store.sp_gemini_runtime_v1 = baseRuntime(null);
+  store.sp_diag_logs_v1 = { logs: [{ ts: T0 - 1000, stage: "render", emitStage: "render", currentTime: 1, shownCueIds: ["jp1"], translatedFlags: [true], resolveOutcomes: ["hit"] }] };
+  delete store.sp_diag_capture_v1;
+  const r21 = await capture();
+
+  test("48. 桶の bytes は UTF-8 バイト（chars より大きい）", () => {
+    const row = r21.cacheBuckets.find((b) => b.path === "/ep/jp");
+    assert.ok(row, "/ep/jp の桶が無い");
+    assert.ok(row.chars > 0 && row.bytes >= row.chars, "bytes/chars が不正: " + JSON.stringify(row));
+    assert.strictEqual(row.utf16Bytes, row.chars * 2, "utf16 が chars×2 でない");
+    assert.ok(r21.cacheTotalChars > 0 && r21.cacheTotalBytes >= r21.cacheTotalChars);
+  });
+
+  test("49. storage 内訳（桶 / diag / runtime / 残り）と同じ単位で並ぶ", () => {
+    const f = r21.storageFootprint;
+    assert.ok(f, "storageFootprint が無い");
+    assert.strictEqual(f.cacheUtf8, r21.cacheTotalBytes);
+    assert.strictEqual(r21.cacheTotalBytesUnit, "utf8", "cacheTotalBytes の単位が宣言されていない");
+    assert.ok(f.diagLogsUtf8 > 0, "diag ログを測っていない");
+    assert.strictEqual(f.diagLogsEntries, 1);
+    assert.strictEqual(f.runtimeUtf8 > 0, true, "runtime を測っていない");
+    assert.ok(typeof f.residualUtf8 === "number", "residual が数値でない");
+    assert.ok(f.cacheSharePct > 0 && f.diagSharePct >= 0, "占有率が不正");
+    assert.ok(
+      r21.notes.some((n) => String(n).indexOf("storage 内訳（UTF-8 換算）") >= 0),
+      JSON.stringify(r21.notes)
+    );
+    assert.ok(r21.reportText.indexOf("\"cacheUtf8\"") >= 0, "STORAGE 行に内訳が無い");
+    assert.ok(r21.reportText.indexOf("\"diagUtf8\"") >= 0, "STORAGE 行に diag が無い");
+  });
+
+  test("50. 単位を混ぜた旧測定（chars=バイト）に戻すと日本語で過小になる", () => {
+    const row = r21.cacheBuckets.find((b) => b.path === "/ep/jp");
+    // 日本語訳を含むため UTF-8 は code unit 数より確実に大きい（旧実測の「4.93M」が chars であった根拠）
+    assert.ok(row.bytes > row.chars, "UTF-8 が chars を上回っていない（日本語fixture不正）");
+    const ratio = Math.round((row.bytes / row.chars) * 100) / 100;
+    assert.ok(ratio > 1.2, "比率が小さすぎる: " + ratio);
+  });
+
+
+  await test("51. 保存スキップ（cache-save-skipped-stale-session）を phase/理由で集計する", async () => {
+    store.sp_diag = true;
+    store.sp_diag_logs_v1 = {
+      logs: [
+        {
+          ts: T0 + 500,
+          stage: "cache-save-skipped-stale-session",
+          emitStage: "cache-save-skipped-stale-session",
+          phase: "pre",
+          reason: "cache_key_moved",
+          key: "sp_cache_r11_%2Fep%2Fjp_gemini_x_kotera_ctx0",
+          liveKey: "sp_cache_r11_%2Fep%2Fjp_gemini_y_kotera_ctx0",
+          droppedEntries: 4
+        },
+        {
+          ts: T0 + 600,
+          stage: "cache-save-skipped-stale-session",
+          emitStage: "cache-save-skipped-stale-session",
+          phase: "post",
+          reason: "model_changed",
+          droppedEntries: 3
+        },
+        {
+          ts: T0 + 700,
+          stage: "cache-save-skipped-stale-session",
+          emitStage: "cache-save-skipped-stale-session",
+          phase: "pre",
+          reason: "cache_key_moved",
+          droppedEntries: 1
+        }
+      ]
+    };
+    const r22 = await capture();
+    const s = r22.cacheSaveSkipped;
+    assert.ok(s, "cacheSaveSkipped が無い");
+    assert.strictEqual(s.events, 3, "events=" + s.events);
+    assert.strictEqual(s.pre, 2, "pre=" + s.pre);
+    assert.strictEqual(s.post, 1, "post=" + s.post);
+    assert.strictEqual(s.droppedEntries, 8, "droppedEntries=" + s.droppedEntries);
+    assert.strictEqual(s.reasons.cache_key_moved, 2, JSON.stringify(s.reasons));
+    assert.strictEqual(s.reasons.model_changed, 1, JSON.stringify(s.reasons));
+    assert.ok(
+      r22.notes.some((n) => String(n).indexOf("保存スキップ（受理済みだが桶に載らない）3 件") >= 0),
+      JSON.stringify(r22.notes)
+    );
+  });
+
 
   console.log(`\n${passed} tests passed.`);
   process.exit(0);

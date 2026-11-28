@@ -3178,6 +3178,32 @@ async function spDiagContentLog(stage, data = {}) {
         currentSession.revision !== saveCtx.revision ||
         currentSession.style !== saveCtx.style
       ) {
+        /**
+         * 受理済みの訳が「メモリにのみ存在しストレージに載らない」経路。
+         * 従来は無言 return で、`D_保存済みで未描画` / `C_受理したが未保存` の区別が
+         * 観測できなかった（レビュー 2026-11-28 派生バグ）。stage=pre で識別する。
+         */
+        const staleReason = !currentSession
+          ? "no_session"
+          : currentSession.id !== saveCtx.sessionId
+            ? "session_replaced"
+            : currentSession.cacheKey !== saveCtx.cacheKey
+              ? "cache_key_moved"
+              : currentSession.model !== saveCtx.model
+                ? "model_changed"
+                : currentSession.revision !== saveCtx.revision
+                  ? "revision_changed"
+                  : "style_changed";
+        if (diagOn()) {
+          spDiagContentEmit("cache-save-skipped-stale-session", {
+            /** payload に stage を入れると log.stage を汚染するため phase にする */
+            phase: "pre",
+            reason: staleReason,
+            key: clipDiag(String(saveCtx.cacheKey || "")),
+            liveKey: clipDiag(String((currentSession && currentSession.cacheKey) || "")),
+            droppedEntries: translatedCueMap.size
+          });
+        }
         return;
       }
       const sessionForSave = currentSession;
@@ -3190,6 +3216,22 @@ async function spDiagContentLog(stage, data = {}) {
           currentSession.cacheKey !== saveCtx.cacheKey ||
           currentSession.model !== saveCtx.model
         ) {
+          /** get() を待っている間にセッションが進んだ。同じく無言 drop → stage=post で可視化 */
+          if (diagOn()) {
+            spDiagContentEmit("cache-save-skipped-stale-session", {
+              phase: "post",
+              reason: !currentSession
+                ? "no_session"
+                : currentSession.id !== saveCtx.sessionId
+                  ? "session_replaced"
+                  : currentSession.cacheKey !== saveCtx.cacheKey
+                    ? "cache_key_moved"
+                    : "model_changed",
+              key: clipDiag(String(key || "")),
+              liveKey: clipDiag(String((currentSession && currentSession.cacheKey) || "")),
+              droppedEntries: translatedCueMap.size
+            });
+          }
           return;
         }
 
