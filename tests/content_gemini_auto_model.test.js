@@ -105,7 +105,7 @@ test("5. モデル不一致応答は受理しない", () => {
 
 test("6. popup にモデル選択 UI がない", () => {
   const fs = require("fs");
-  const html = fs.readFileSync(require("path").join(__dirname, "../popup.html"), "utf8");
+  const html = fs.readFileSync(require("path").join(__dirname, "../popup.html"), "utf8").replace(/\r\n/g, "\n");
   assert.ok(!html.includes('id="gemini_model"'));
   assert.ok(html.includes("自動選択"));
 });

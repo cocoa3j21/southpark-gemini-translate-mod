@@ -34,7 +34,7 @@ global.getComputedStyle = () => ({ position: "relative" });
 
 const sel = require("../gemini_model_selector.js");
 const content = require("../content.js");
-const bgSrc = fs.readFileSync(path.join(ROOT, "background.js"), "utf8");
+const bgSrc = fs.readFileSync(path.join(ROOT, "background.js"), "utf8").replace(/\r\n/g, "\n");
 
 let passed = 0;
 function test(name, fn) {

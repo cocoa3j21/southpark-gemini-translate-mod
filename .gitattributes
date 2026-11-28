@@ -1,0 +1,13 @@
+# 改行コードを LF に固定する。
+# 理由: core.autocrlf=true の環境では fresh clone が CRLF 展開になり、
+#       ソース文字列を indexOf/includes で検証するテスト（content_models_cooling 等）が
+#       環境依存で落ちる。checkout を LF にすれば作者ツリーと同一挙動になる。
+* text=auto eol=lf
+*.js text eol=lf
+*.json text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.md text eol=lf
+*.svg text eol=lf
+*.png binary
+*.ico binary

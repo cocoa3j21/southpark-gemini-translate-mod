@@ -30,7 +30,7 @@ global.location = { pathname: "/ep/cool" };
 global.getComputedStyle = () => ({ position: "relative" });
 
 const content = require("../content.js");
-const contentSrc = fs.readFileSync(path.join(__dirname, "../content.js"), "utf8");
+const contentSrc = fs.readFileSync(path.join(__dirname, "../content.js"), "utf8").replace(/\r\n/g, "\n");
 
 let passed = 0;
 function test(name, fn) {

@@ -4,7 +4,15 @@
 
 const assert = require("assert");
 const plan = require("../context_translation_plan.js");
-const corpus = require("../local-analysis/context_eval_corpus_s1e11.json");
+// corpus は実字幕データ由来で再配布不可のため意図的に git 管理外（local-analysis/ は .gitignore）。
+// 存在しない環境（fresh clone / CI）では corpus 依存の 2 ケースだけスキップし、
+// plan ロジック本体の検証は必ず走るようにする。
+let corpus = null;
+try {
+  corpus = require("../local-analysis/context_eval_corpus_s1e11.json");
+} catch (e) {
+  console.log("[SKIP] context_eval_corpus が無い環境のため corpus 依存の検証はスキップします");
+}
 
 let passed = 0;
 
@@ -64,6 +72,10 @@ test("4. fingerprint は文脈窓ごとに変わる", () => {
 });
 
 test("5. 評価コーパス tuning / holdout が分離", () => {
+  if (!corpus) {
+    console.log("  [SKIP] 5. 評価コーパス（ファイル非同行）");
+    return;
+  }
   const tuningIds = new Set(corpus.tuning.map((row) => row.targetCueId));
   for (const row of corpus.holdout) {
     assert.ok(!tuningIds.has(row.targetCueId), `holdout ${row.targetCueId} overlaps tuning`);
@@ -88,6 +100,10 @@ test("6a. following 接頭辞再利用判定", () => {
 });
 
 test("6. コーパスカテゴリに必須軸が含まれる", () => {
+  if (!corpus) {
+    console.log("  [SKIP] 6. コーパスカテゴリ（ファイル非同行）");
+    return;
+  }
   const cats = new Set(corpus.tuning.map((r) => r.category));
   for (const need of ["sentence_span", "multi_speaker_dash", "slang", "unknown_speaker"]) {
     assert.ok(cats.has(need), `missing tuning category ${need}`);
