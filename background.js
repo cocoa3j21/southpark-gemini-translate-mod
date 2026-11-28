@@ -1061,6 +1061,21 @@ async function spgtCaptureSubtitleGap(opts) {
    * キャッシュ保存失敗（quota 含む）。旧実装は console.warn のみで capture にも出ず、
    * 「受理したのに保存されていない」層の原因を確定できなかった。
    */
+  /** SW 内の同一 RPC フォールバック応答を受理した実績（model_mismatch 誤破棄の対策） */
+  const fbAccepts = byStage["model-fallback-accept"] || [];
+  res.modelFallbackAccept = {
+    events: fbAccepts.length,
+    cues: fbAccepts.reduce((n, e) => n + (e.cueCount || 0), 0),
+    pairs: fbAccepts.slice(-4).map((e) => String(e.requestModel || "?") + "→" + String(e.usedModel || "?")),
+    last: fbAccepts.slice(-2)
+  };
+  if (fbAccepts.length) {
+    res.notes.push(
+      "SW フォールバック受理 " + fbAccepts.length + " 件 / " + res.modelFallbackAccept.cues +
+        " 行（例 " + res.modelFallbackAccept.pairs[0] +
+        "）＝model_mismatch で捨てずに受理した。再 RPC を節約できている"
+    );
+  }
   const saveFails = byStage["cache-save-fail"] || [];
   res.cacheSaveFailures = saveFails.slice(-5);
   if (saveFails.length) {
@@ -1595,6 +1610,8 @@ async function spgtCaptureSubtitleGap(opts) {
       pauseRemainMs: res.runtime ? res.runtime.sendPauseRemainMs : null,
       excluded: res.runtime ? Object.keys(res.runtime.excludedUntil || {}) : [],
       unavailable: res.runtime ? res.runtime.unavailableModels : [],
+      modelFallbackEvents: res.modelFallbackAccept ? res.modelFallbackAccept.events : 0,
+      modelFallbackPairs: res.modelFallbackAccept ? res.modelFallbackAccept.pairs : [],
       cacheTotalCueIds: res.cacheTotalCueIds
     }),
     "BUCKETS   " + JSON.stringify({

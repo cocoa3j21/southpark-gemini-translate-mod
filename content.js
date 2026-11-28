@@ -141,6 +141,33 @@ async function spDiagContentLog(stage, data = {}) {
     return got === expected;
   }
 
+  /**
+   * SW が同一 RPC 内でフォールバックした（要求 A が 503 等で B に替わり B が成功した）かを判別する。
+   *
+   * `responseModelMatchesSnapshot` の完全一致だけを通すと、この正当なフォールバック応答を
+   * 全件破棄してしまい、①分辺り上限を消費する再 RPC、②「Translation failed permanently」の
+   * 誤解を招くログ（実測 2026-11-28 `結果受付不可: model_mismatch`）を起こしていた。
+   * 一方 `snapshotMatchesAcceptContext` は同じ切替を許容しており、2つの検証が非対称だった。
+   *
+   * 受理してよい条件（すべて必要）:
+   *  - engine が gemini
+   *  - 要求モデル・応答モデルの両方が翻訳可能な Lite 候補（-tts / -image 等は不可）
+   *  - 実行モデルが要求と**実際に違う**（同じならフォールバックではない）
+   *  - BG 自身が `requestedModel` で「あなたの要求したモデル」と**積極的に宣言**している
+   *    （`requestedModel` 欠落の応答は旧契約どおり拒否＝別タブ・旧 code・他経路の混入を認めない）
+   */
+  function isLegitSwModelFallback(snapshot, response) {
+    if (!snapshot || !response) return false;
+    if ((snapshot.engine || "gemini") !== "gemini") return false;
+    const expected = snapshot.requestModel || snapshot.model;
+    const got = response.usedModel;
+    const asked = response.requestedModel;
+    if (!expected || !got) return false;
+    if (got === expected) return false;
+    if (asked !== expected) return false;
+    return isNormalGeminiCandidateId(expected) && isNormalGeminiCandidateId(got);
+  }
+
   function getSpGeminiModelSelector() {
     if (typeof SpGeminiModelSelector !== "undefined") return SpGeminiModelSelector;
     try {
@@ -656,6 +683,9 @@ async function spDiagContentLog(stage, data = {}) {
   /** A案の保存時 prune 実績（ctxfp 旧世代）。診断用 */
   let lastCacheFpPrune = null;
   let cacheFpPruneTotal = 0;
+  /** SW の同一 RPC 内フォールバック応答を受理した実績（model_mismatch 誤破棄の対策） */
+  let lastModelFallbackAccept = null;
+  let modelFallbackAcceptCount = 0;
   let geminiSendPauseUntil = 0;
   let geminiSendTimestamps = [];
   let geminiPaceResumeTimer = null;
@@ -1247,10 +1277,32 @@ async function spDiagContentLog(stage, data = {}) {
     const gotModel = response.usedModel || response.requestedModel || response.activeModelId;
     const safetyPartialRecovery = response.partialRecovery === true &&
       (snapshot.engine || "gemini") === "gemini" && isNormalGeminiCandidateId(gotModel);
-    if (!responseModelMatchesSnapshot(snapshot, response) && !safetyPartialRecovery) {
+    // SW 内の同一 RPC で Lite→Lite のフォールバックが起きた場合は受理する（下文で counts に記録）
+    const modelMatches = responseModelMatchesSnapshot(snapshot, response);
+    const swModelFallback = !modelMatches && isLegitSwModelFallback(snapshot, response);
+    if (!modelMatches && !safetyPartialRecovery && !swModelFallback) {
       releaseInflightItems(items, session);
       pendingBatchAccepts.delete(acceptKey);
       return { accepted: false, reason: "model_mismatch", detailReason: "response_model_differs" };
+    }
+    if (swModelFallback) {
+      lastModelFallbackAccept = {
+        at: Date.now(),
+        requestModel: snapshot.requestModel || snapshot.model || null,
+        usedModel: response.usedModel || null,
+        cueCount: items.length,
+        acceptKey: clipDiag(acceptKey)
+      };
+      modelFallbackAcceptCount += 1;
+      if (diagOn()) {
+        spDiagContentEmit("model-fallback-accept", {
+          acceptKey: clipDiag(acceptKey),
+          requestModel: lastModelFallbackAccept.requestModel,
+          usedModel: lastModelFallbackAccept.usedModel,
+          cueCount: items.length,
+          modelSwitchReason: response.modelSwitchReason || null
+        });
+      }
     }
 
     // K1/K2 契約版: partialRecovery は詳細アライメントで欠落 index を確定する。
@@ -3747,6 +3799,14 @@ async function spDiagContentLog(stage, data = {}) {
             `[SouthPark-AI] Models cooling: resending in about ${coolSec}s (auto-retry disabled during exclusion):`,
             err.message
           );
+        } else if (err.failureStage === "accept_reject") {
+          // 受理拒否（model_mismatch / context_mismatch / keyed_mismatch 等）は通信の失敗ではない。
+          // inFlight は解放済みで通常のポーリングから再要求されるため「永続失敗」と出さない。
+          console.warn(
+            `[SouthPark-AI] Batch result discarded (${err.geminiErrorKind || "reject"}); ` +
+            `re-requested from current context (attempt ${attempt + 1}/${attemptCap + 1}):`,
+            err.message
+          );
         } else {
           console.error(
             `[SouthPark-AI] Translation failed permanently (attempt ${attempt + 1}/${attemptCap + 1}):`,
@@ -3760,6 +3820,8 @@ async function spDiagContentLog(stage, data = {}) {
         if (isModelsCooling) {
           const coolSec = Math.max(1, Math.round((err.retryAfterMs || BATCH_FAIL_COOLDOWN_MS.default) / 1000));
           showStatusBadge(`モデル一時除外中: 約${coolSec}秒後に自動再送`, false, 7000, true);
+        } else if (err.failureStage === "accept_reject") {
+          showStatusBadge("応答を破棄: 現在の状況から自動で再取得します", false, 5000, true);
         } else {
           showStatusBadge(`翻訳エラー: ${err.message}`, false, 7000, true);
         }
@@ -5319,6 +5381,7 @@ async function spDiagContentLog(stage, data = {}) {
       getGeminiModelForRequest,
       getRequestModelNameForEngine,
       responseModelMatchesSnapshot,
+    isLegitSwModelFallback,
       triggerPrefetch,
       loadEpisodeCache,
       scheduleSaveEpisodeCache,
@@ -5480,6 +5543,8 @@ async function spDiagContentLog(stage, data = {}) {
         cacheSaveFailureCount,
         lastCacheFpPrune,
         cacheFpPruneTotal,
+        lastModelFallbackAccept,
+        modelFallbackAcceptCount,
         geminiSendPauseUntil,
         geminiSendTimestamps,
         isCacheLoaded,
@@ -5546,6 +5611,8 @@ async function spDiagContentLog(stage, data = {}) {
         cacheSaveFailureCount = 0;
         lastCacheFpPrune = null;
         cacheFpPruneTotal = 0;
+        lastModelFallbackAccept = null;
+        modelFallbackAcceptCount = 0;
         geminiSendPauseUntil = 0;
         geminiSendTimestamps = [];
         if (geminiPaceResumeTimer) {
