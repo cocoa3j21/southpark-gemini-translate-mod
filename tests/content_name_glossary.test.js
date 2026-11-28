@@ -34,13 +34,18 @@ test("1. 採用済みがプロンプトに入り候補は入らない", () => {
   const adopted = names.getAdoptedEntries().map((r) => r.id);
   const candidates = names.getCandidateEntries().map((r) => r.id);
   assert.ok(adopted.includes("stan_marsh"));
-  assert.ok(candidates.includes("chef"));
+  // Chef は 28名固定語彙で採用済みへ昇格。候補は訳語未確定の mr_slave のみ。
+  assert.ok(adopted.includes("chef"));
+  assert.deepStrictEqual(candidates, ["mr_slave"]);
   const prompt = bg.PROPER_NOUN_GLOSSARY;
   assert.ok(prompt.includes("Stan Marsh → スタン・マーシュ"));
   assert.ok(prompt.includes("ウェンディ・テスタバーガー"));
   assert.ok(prompt.includes("エレン先生"));
+  assert.ok(prompt.includes("シェフ"));
+  // Chef の固有名（本名）は話者誤変換防止のためプロンプトへ出さない。
   assert.ok(!prompt.includes("Jerome McElroy"));
-  assert.ok(!prompt.includes("シェフ"));
+  // 候補（Mr. Slave）の訳語は混入しない。
+  assert.ok(!prompt.includes("スレイブ"));
 });
 
 test("2. 短縮名のフルネーム化を促さない", () => {

@@ -40,8 +40,9 @@ test("1. 行数に応じて待ち時間が伸びる", () => {
   assert.ok(t12 <= content.REQUEST_TIMEOUT_MAX_MS);
 });
 
-test("2. 12行超は RPC 上限定数が定義されている", () => {
-  assert.strictEqual(content.MAX_LINES_PER_TRANSLATE_RPC, 12);
+// 無料枠はリクエスト数が律速のため 1メッセージあたり 12→20 行へ拡大（content.js 側コメント準拠）。
+test("2. 20行超は RPC 上限定数が定義されている", () => {
+  assert.strictEqual(content.MAX_LINES_PER_TRANSLATE_RPC, 20);
 });
 
 test("3. 実ログで見えた旧上限 32500/35000/45000 は行数から算出される", () => {

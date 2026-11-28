@@ -134,6 +134,69 @@
     return { ok: true, translations };
   }
 
+  /**
+   * K1/K2 契約版: 部分応答（SAFETY 回復など）で届いた requestId だけ受理し、
+   * 欠落は missingIndexes に列挙して全体拒否しない。unknown_id / duplicate_id / 全欠落(missing_id) は拒否。
+   * 既存 validateKeyedTranslations（strict・全件必須）は不変。
+   */
+  function validateKeyedPartial(expectedIds, keyed) {
+    const expected = Array.isArray(expectedIds) ? expectedIds.filter(Boolean) : [];
+    if (expected.length === 0) return { ok: false, reason: "missing_id" };
+    let rows = [];
+    if (Array.isArray(keyed)) {
+      rows = keyed.map(normalizeKeyedRow).filter(Boolean);
+    } else if (keyed && typeof keyed === "object") {
+      rows = Object.entries(keyed).map(([id, text]) => normalizeKeyedRow({ id, text })).filter(Boolean);
+    } else {
+      return { ok: false, reason: "invalid_payload" };
+    }
+    const byId = new Map();
+    for (const row of rows) {
+      if (byId.has(row.id)) return { ok: false, reason: "duplicate_id" };
+      byId.set(row.id, row.text);
+    }
+    for (const id of byId.keys()) {
+      if (!expected.includes(id)) return { ok: false, reason: "unknown_id" };
+    }
+    let present = 0;
+    const missingIds = [];
+    for (const id of expected) {
+      if (byId.has(id)) present++;
+      else missingIds.push(id);
+    }
+    if (present === 0) return { ok: false, reason: "missing_id" };
+    return { ok: true, byId, missingIds };
+  }
+
+  function alignItemsToKeyedTranslationsPartial(items, response) {
+    const list = Array.isArray(items) ? items : [];
+    const expectedIds = list.map((item) => item && item.requestId).filter(Boolean);
+    if (expectedIds.length !== list.length) {
+      return { ok: false, reason: "missing_request_id" };
+    }
+    const keyed = response && response.translationsKeyed;
+    const validation = validateKeyedPartial(expectedIds, keyed);
+    if (!validation.ok) {
+      return { ok: false, reason: validation.reason || "keyed_mismatch" };
+    }
+    const translations = [];
+    const missingIndexes = [];
+    list.forEach((item, index) => {
+      if (validation.byId.has(item.requestId)) {
+        translations.push(validation.byId.get(item.requestId));
+      } else {
+        translations.push(null);
+        missingIndexes.push(index);
+      }
+    });
+    return {
+      ok: true,
+      translations,
+      missingIndexes,
+      partial: missingIndexes.length > 0
+    };
+  }
+
   function formatRequestIdBlock(texts, lineMeta) {
     const list = Array.isArray(texts) ? texts : [];
     const meta = Array.isArray(lineMeta) ? lineMeta : [];
@@ -304,6 +367,8 @@ ${rows.join("\n")}
     translationCacheEntryMatches,
     validateKeyedTranslations,
     alignItemsToKeyedTranslations,
+    validateKeyedPartial,
+    alignItemsToKeyedTranslationsPartial,
     formatRequestIdBlock,
     parseGeminiKeyedTranslationResponse,
     wrapPositionalTranslationsAsKeyed,
