@@ -138,5 +138,49 @@ test("9. isCueActiveAtTime は半開区間 [start, end)", () => {
   assert.strictEqual(content.isCueActiveAtTime(c, 7), false);
 });
 
+test("10. 元 VTT が重なれば 2 件同時に出る（仕様＝欠落ではない）", () => {
+  const c1 = cue("g1", "Friends, we gather in this place", 66, 69.5);
+  const c2 = cue("g2", "It is then that we must understand", 69.29, 72);
+  content.storeTranslationResult(content.cueLineMeta(c1), "[訳] 前", "kotera");
+  content.storeTranslationResult(content.cueLineMeta(c2), "[訳] 後", "kotera");
+  const v = videoAt(69.4, [track([c1, c2])]);
+  const items = content.buildSubtitleDisplayItems(v, null);
+  assert.strictEqual(items.length, 2, "重なり 2 件が同時に無い: " + items.length);
+  assert.strictEqual(items[0].orig, "Friends, we gather in this place", "開始時刻順でない（前）");
+  assert.strictEqual(items[1].orig, "It is then that we must understand", "開始時刻順でない（後）");
+  assert.strictEqual(items[0].trans, "[訳] 前");
+  assert.strictEqual(items[1].trans, "[訳] 後");
+});
+
+test("11. 3 件以上重なった場合は開始時刻の新しい後続 2 件が残る（slice(-2)）", () => {
+  const c1 = cue("o1", "One", 10, 20);
+  const c2 = cue("o2", "Two", 15, 20);
+  const c3 = cue("o3", "Three", 18, 20);
+  [c1, c2, c3].forEach((c) => {
+    content.storeTranslationResult(content.cueLineMeta(c), "[訳]" + c.id, "kotera");
+  });
+  const v = videoAt(19, [track([c1, c2, c3])]);
+  const items = content.buildSubtitleDisplayItems(v, null);
+  assert.strictEqual(items.length, 2, "上限 2 件でない: " + items.length);
+  assert.deepStrictEqual(items.map((r) => r.orig), ["Two", "Three"], "後続 2 件が残っていない");
+});
+
+test("12. 重複排除は cueId 単位（別 cueId・同一本文は 2 件残る／同一 cueId は 1 件）", () => {
+  const a = cue("d1", "Same words", 5, 8);
+  const b = cue("d2", "Same words", 6, 8);
+  content.storeTranslationResult(content.cueLineMeta(a), "[訳]A", "kotera");
+  content.storeTranslationResult(content.cueLineMeta(b), "[訳]B", "kotera");
+  const v2 = videoAt(7, [track([a, b])]);
+  const two = content.buildSubtitleDisplayItems(v2, null);
+  assert.strictEqual(two.length, 2, "別 cueId・同一本文を潰した: " + two.length);
+
+  const t1 = track([cue("same", "Dup line", 5, 8)]);
+  const t2 = track([cue("same", "Dup line", 5, 8)]);
+  const v1 = videoAt(7, [t1, t2]);
+  const one = content.buildSubtitleDisplayItems(v1, null);
+  assert.strictEqual(one.length, 1, "同一 cueId が重複した: " + one.length);
+});
+
+
 console.log(`\n=== Test Results: ${passed} passed, ${failed} failed ===`);
 if (failed > 0) process.exit(1);
