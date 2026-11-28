@@ -1,0 +1,240 @@
+/**
+ * Fix 4a: ctxfp（文脈指紋）ドリフト対策の回帰テスト。
+ *
+ * 指紋は track.cues の隣接窓から作られるため、前後 cue の増減・統合・text 遅延ロードで
+ * 後から変わる。実測で accept 時のキーと表示時のキーが index 7（指紋値）だけズレ、
+ * matchesAnyStored:false となって同じ行なのに保存済み訳が永久に引けなかった（＝字幕が切れる）。
+ *
+ * 4a: 受領時は ctxfp 付きキー＋ベースキー（ctxfp なし）へ別名保存（ベース既存なら上書きしない）、
+ *     読みは ctxfp 付き → ベース の順。
+ */
+const assert = require("assert");
+
+const store = {};
+global.chrome = {
+  runtime: {
+    onInstalled: { addListener: () => {} },
+    onMessage: { addListener: () => {} },
+    sendMessage: async () => ({}),
+    lastError: null
+  },
+  storage: {
+    local: {
+      get: async (key) => {
+        if (key === null || key === undefined) return { ...store };
+        if (typeof key === "string") return { [key]: store[key] };
+        const out = {};
+        for (const k of [].concat(key)) out[k] = store[k];
+        return out;
+      },
+      set: async (obj) => Object.assign(store, obj)
+    },
+    onChanged: { addListener: () => {} }
+  }
+};
+global.document = {
+  querySelector: () => null,
+  getElementById: () => null,
+  fullscreenElement: null,
+  addEventListener: () => {},
+  createElement: () => ({ style: { setProperty() {} }, classList: { add() {}, remove() {}, contains: () => false }, appendChild() {} }),
+  body: { appendChild: () => {} }
+};
+global.window = global;
+global.location = { pathname: "/ep/alias" };
+global.getComputedStyle = () => ({ position: "relative" });
+
+const content = require("../content.js");
+
+let passed = 0;
+function test(name, fn) {
+  try {
+    fn();
+    passed++;
+    console.log(`  [PASS] ${name}`);
+  } catch (e) {
+    console.error(`  [FAIL] ${name}`, e);
+    process.exit(1);
+  }
+}
+
+const STYLE = "kotera";
+function mkItem(fp) {
+  return {
+    cueId: "778899001122334455667788",
+    text: "We should go on a cruise or something.",
+    start: 38.5,
+    end: 41.2,
+    speaker: null,
+    multiSpeaker: false,
+    contextFingerprint: fp
+  };
+}
+
+function fresh() {
+  content._resetState();
+  Object.keys(store).forEach((k) => delete store[k]);
+  content.applyStoredSettings({
+    engine: "gemini",
+    style: STYLE,
+    gemini_key: "fake",
+    context_translation_enabled: true,
+    mask_kenny_mumble: false,
+    prefetch_poll_enabled: false
+  });
+  content.switchEpisodeSession("/ep/alias", STYLE);
+}
+
+console.log("=== ctxfp base-key alias (Fix 4a) ===\n");
+
+test("1. baseLookupKeyFor は ctxfp を落としたキーを返す", () => {
+  fresh();
+  const withFp = mkItem("ctxp1:778899001122334455667788:A:prior");
+  const full = content.buildTranslationLookupKey(withFp, STYLE);
+  const base = content.baseLookupKeyFor(withFp, STYLE);
+  assert.notStrictEqual(full, base, "ctxfp が落ちても同じキーになっている");
+  assert.ok(full.includes("ctxfp"), "full 側に ctxfp が無い");
+  assert.ok(!base.includes("ctxfp"), "base 側に ctxfp が残っている");
+  const noFp = mkItem("");
+  assert.strictEqual(content.baseLookupKeyFor(noFp, STYLE), content.buildTranslationLookupKey(noFp, STYLE));
+});
+
+test("2. 受領時に ctxfp 付き＋ベースキーの 2 件を別名保存する", () => {
+  fresh();
+  const item = mkItem("ctxp1:778899001122334455667788:A:prior");
+  assert.strictEqual(content.storeTranslationResult(item, "クルーズに行こう", STYLE), true, "保存されなかった");
+  const map = content._getState().translatedCueMap;
+  assert.strictEqual(map.size, 2, "期待 2 件に対し " + map.size);
+  assert.ok(map.has(content.buildTranslationLookupKey(item, STYLE)), "ctxfp 付きキーが無い");
+  assert.ok(map.has(content.baseLookupKeyFor(item, STYLE)), "ベース別名が無い");
+});
+
+test("3. ベースキーが既存なら上書きしない", () => {
+  fresh();
+  const item = mkItem("ctxp1:778899001122334455667788:A:prior");
+  const map = content._getState().translatedCueMap;
+  const baseKey = content.baseLookupKeyFor(item, STYLE);
+  map.set(baseKey, {
+    orig: item.text, trans: "先行訳", speaker: null, multiSpeaker: false,
+    start: item.start, end: item.end, cueId: item.cueId, contextFingerprint: ""
+  });
+  const sizeBefore = map.size;
+  content.storeTranslationResult(item, "後から訳", STYLE);
+  assert.strictEqual(map.get(baseKey).trans, "先行訳", "既存のベースキーを上書きした");
+  assert.strictEqual(map.size, sizeBefore + 1, "ctxfp 付きキーだけ増えるはず");
+});
+
+test("4. 窓がズレた（suffix 関係）ctxfp でもベース別名で訳が引ける", () => {
+  fresh();
+  const stored = mkItem("ctxp1:778899001122334455667788:A:prior|B:prior");
+  content.storeTranslationResult(stored, "クルーズに行こう", STYLE);
+  const drifted = mkItem("ctxp1:778899001122334455667788:B:prior");
+  assert.ok(
+    !content._getState().translatedCueMap.has(content.buildTranslationLookupKey(drifted, STYLE)),
+    "前提: ズレた ctxfp 付きキーは未保存のはず"
+  );
+  assert.strictEqual(content.hasStoredTranslation(drifted, STYLE), true, "別名が効かず未訳扱い");
+  assert.strictEqual(
+    content.resolveStoredTranslation(drifted, STYLE),
+    "クルーズに行こう",
+    "resolve が別名を引けない"
+  );
+});
+
+test("5. 表示側の解決ソースは cueMap-alias と区別される", () => {
+  fresh();
+  const stored = mkItem("ctxp1:778899001122334455667788:A:prior|B:prior");
+  content.storeTranslationResult(stored, "訳アリ", STYLE);
+  const drifted = mkItem("ctxp1:778899001122334455667788:B:prior");
+  assert.strictEqual(content.displayResolveSourceForItem(drifted, STYLE), "cueMap-alias");
+  assert.strictEqual(content.displayResolveSourceForItem(stored, STYLE), "cueMap");
+  assert.strictEqual(
+    content.displayResolveSourceForItem({ ...mkItem("ctxp1:0000:Z:prior"), cueId: "unseen-0000" }, STYLE),
+    "none"
+  );
+});
+
+test("5b. 無関係な文脈（ズレ関係にない）は別名でも引かない ― #5 契約の維持", () => {
+  fresh();
+  const stored = mkItem("ctxp1:778899001122334455667788:A:prior|B:prior");
+  content.storeTranslationResult(stored, "訳アリ", STYLE);
+  const unrelated = mkItem("ctxp1:778899001122334455667788:Q:prior|B:prior");
+  assert.strictEqual(content.resolveStoredTranslation(unrelated, STYLE), null, "別文脈の訳を流用した");
+  const otherTarget = mkItem("ctxp1:9999:A:prior");
+  assert.strictEqual(content.resolveStoredTranslation(otherTarget, STYLE), null, "別行の訳を流用した");
+  const legacy = { ...mkItem("fp-b"), cueId: "legacy-fp-1" };
+  assert.strictEqual(content.isFingerprintWindowDrift("fp-a", "fp-b"), false, "ctxp 形式以外を受理した");
+});
+
+test("5c. isFingerprintWindowDrift の判定境界", () => {
+  const T = "778899001122334455667788";
+  assert.strictEqual(content.isFingerprintWindowDrift(`ctxp1:${T}:`, `ctxp1:${T}:`), true);
+  assert.strictEqual(content.isFingerprintWindowDrift(`ctxp1:${T}:A:prior`, `ctxp1:${T}:A:prior`), true);
+  assert.strictEqual(content.isFingerprintWindowDrift(`ctxp1:${T}:A:prior|B:prior`, `ctxp1:${T}:B:prior`), true, "suffix を拒否した");
+  assert.strictEqual(content.isFingerprintWindowDrift(`ctxp1:${T}:A:prior|B:prior`, `ctxp1:${T}:A:prior`), true, "prefix を拒否した");
+  assert.strictEqual(content.isFingerprintWindowDrift(`ctxp1:${T}:A:prior|B:prior`, `ctxp1:${T}:C:prior`), false);
+  assert.strictEqual(content.isFingerprintWindowDrift(`ctxp1:${T}:A:prior`, `ctxp2:${T}:A:prior`), false, "planRev 違いを受理した");
+  assert.strictEqual(content.isFingerprintWindowDrift(`ctxp1:${T}:A:prior`, "ctxp1:OTHER:A:prior"), false, "target 違いを受理した");
+  // following は非対称: 保存側が表示側より未来文脈を多く使っている場合は流用しない（#6 契約）
+  assert.strictEqual(
+    content.isFingerprintWindowDrift(`ctxp1:${T}:A:following`, `ctxp1:${T}:`), false,
+    "保存側の following が表示側より多いケースを受理した"
+  );
+  assert.strictEqual(
+    content.isFingerprintWindowDrift(`ctxp1:${T}:`, `ctxp1:${T}:A:following`), true,
+    "表示側が future を増やしただけ（既存契約向き）を拒否した"
+  );
+  assert.strictEqual(
+    content.isFingerprintWindowDrift(`ctxp1:${T}:A:following|B:following`, `ctxp1:${T}:A:following`), false,
+    "following の縮約を受理した（保存側が多い）"
+  );
+});
+
+test("6. ctxfp 無し（context OFF 相当）は二重保存しない", () => {
+  fresh();
+  const item = mkItem("");
+  content.storeTranslationResult(item, "一枚だけで良い", STYLE);
+  assert.strictEqual(content._getState().translatedCueMap.size, 1, "別名を無駄に追加した");
+});
+
+test("7. resolve は ctxfp 付きキーを優先する（別名は受け皿）", () => {
+  fresh();
+  const item = mkItem("fpShared");
+  content.storeTranslationResult(item, "文脈付きの訳", STYLE);
+  const map = content._getState().translatedCueMap;
+  map.set(content.buildTranslationLookupKey(item, STYLE), {
+    orig: item.text, trans: "最新の文脈訳", speaker: null, multiSpeaker: false,
+    start: item.start, end: item.end, cueId: item.cueId, contextFingerprint: "fpShared"
+  });
+  assert.strictEqual(content.resolveStoredTranslation(item, STYLE), "最新の文脈訳", "full が優先されていない");
+});
+
+test("8. 実測パターン（スライディング窓: 1 件落ち 1 件入り）も別名で復旧する", () => {
+  fresh();
+  const T = "778899001122334455667788";
+  const stored = mkItem(`ctxp1:${T}:A:prior|B:prior|C:prior|D:prior|E:following`);
+  content.storeTranslationResult(stored, "スライド復旧訳", STYLE);
+  const slid = mkItem(`ctxp1:${T}:B:prior|C:prior|D:prior|X:prior|E:following`);
+  assert.strictEqual(content.isFingerprintWindowDrift(stored.contextFingerprint, slid.contextFingerprint), true, "スライドを拒否した");
+  assert.strictEqual(content.hasStoredTranslation(slid, STYLE), true, "別名が効かない");
+  assert.strictEqual(content.resolveStoredTranslation(slid, STYLE), "スライド復旧訳", "resolve が別名を引けない");
+});
+
+test("9. 重複率が低い（半分しか合わない）別文脈は依然として拒否する", () => {
+  fresh();
+  const T = "778899001122334455667788";
+  const stored = mkItem(`ctxp1:${T}:A:prior|B:prior|C:prior|D:prior|E:following`);
+  content.storeTranslationResult(stored, "守りたい訳", STYLE);
+  const far = mkItem(`ctxp1:${T}:Q:prior|R:prior|C:prior|D:prior|E:following`);
+  assert.strictEqual(content.isFingerprintWindowDrift(stored.contextFingerprint, far.contextFingerprint), false, "重複 2/4 を受理した");
+  assert.strictEqual(content.resolveStoredTranslation(far, STYLE), null, "別文脈の訳を流用した");
+});
+
+test("10. following が増えるだけ（表示側が広い）は従来どおり許す", () => {
+  const T = "778899001122334455667788";
+  assert.strictEqual(
+    content.isFingerprintWindowDrift(`ctxp1:${T}:A:prior`, `ctxp1:${T}:A:prior|E:following`), true
+  );
+});
+console.log(`\n${passed} tests passed.`);
+process.exit(0);
