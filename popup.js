@@ -4,7 +4,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   const defaultModel =
     typeof SpGeminiStandardModel !== "undefined"
       ? SpGeminiStandardModel.getDefaultCandidateId()
-      : "gemini-flash-latest";
+      : "gemini-flash-lite-latest";
   const fixedLabel = document.getElementById("gemini_fixed_model_label");
   const switchReason = document.getElementById("gemini_model_switch_reason");
   if (fixedLabel) fixedLabel.textContent = defaultModel;
@@ -42,10 +42,29 @@ document.addEventListener("DOMContentLoaded", async () => {
     return spDeepL.normalizeDeepLAuthKeyInput(deeplAuthInput.value);
   }
 
+  /**
+   * エンジン別のキー前提条件。選択していないエンジンのキーは要求も検証もしない。
+   * （従来は Gemini 選択時でも DeepL 欄の形式検証を通らないと保存を中止していた）
+   * 入力済みの DeepL キーは検証を続け、誤った値の保存を防ぐ。
+   * @param {string} engine "gemini" | "deepl"
+   * @param {string} deeplRaw DeepL 欄の trimmed 値
+   * @returns {{ok:boolean, error?:string, deeplAuth:string}}
+   */
+  function resolveKeyInputsForEngine(engine, deeplRaw) {
+    if (engine !== "deepl" && !deeplRaw) return { ok: true, deeplAuth: "" };
+    const norm = spDeepL && typeof spDeepL.normalizeDeepLAuthKeyInput === "function"
+      ? spDeepL.normalizeDeepLAuthKeyInput(deeplRaw)
+      : { ok: true, key: deeplRaw };
+    if (!norm.ok) {
+      return { ok: false, error: norm.error || "DeepL APIキーの形式が不正です。", deeplAuth: "" };
+    }
+    return { ok: true, deeplAuth: norm.key };
+  }
+
   const data = await chrome.storage.local.get([
     "engine", "gemini_key", "deepl_auth", "deepl_type",
     "style", "display_mode", "font_size", "show_notifications", "mask_kenny_mumble",
-    "context_translation_enabled"
+    "context_translation_enabled", "prefetch_poll_enabled"
   ]);
 
   if (data.engine) {
@@ -68,6 +87,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
   document.getElementById("mask_kenny_mumble").checked = data.mask_kenny_mumble !== false;
   document.getElementById("context_translation_enabled").checked = data.context_translation_enabled === true;
+  document.getElementById("prefetch_poll_enabled").checked = data.prefetch_poll_enabled === true;
 
   updateEngineVisibility();
 
@@ -101,18 +121,20 @@ document.addEventListener("DOMContentLoaded", async () => {
     const engine = form.querySelector('input[name="engine"]:checked').value;
     const deeplType = form.querySelector('input[name="deepl_type"]:checked')?.value || "free";
     const geminiKey = document.getElementById("gemini_key").value.trim();
-    const deeplNorm = normalizeDeepLKeyFromForm();
-    if (!deeplNorm.ok) {
-      showStatus(deeplNorm.error || "DeepL APIキーの形式が不正です。", "error");
+    const deeplRaw = document.getElementById("deepl_auth").value.trim();
+    const keyInputs = resolveKeyInputsForEngine(engine, deeplRaw);
+    if (!keyInputs.ok) {
+      showStatus(keyInputs.error, "error");
       return;
     }
-    const deeplAuth = deeplNorm.key;
+    const deeplAuth = keyInputs.deeplAuth;
     const style = document.getElementById("style").value;
     const displayMode = document.getElementById("display_mode").value;
     const fontSize = document.getElementById("font_size").value;
     const showNotifications = document.getElementById("show_notifications").checked;
     const maskKennyMumble = document.getElementById("mask_kenny_mumble").checked;
     const contextTranslationEnabled = document.getElementById("context_translation_enabled").checked;
+    const prefetchPollEnabled = document.getElementById("prefetch_poll_enabled").checked;
 
     await chrome.storage.local.set({
       engine: engine,
@@ -124,7 +146,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       font_size: fontSize,
       show_notifications: showNotifications,
       mask_kenny_mumble: maskKennyMumble,
-      context_translation_enabled: contextTranslationEnabled
+      context_translation_enabled: contextTranslationEnabled,
+      prefetch_poll_enabled: prefetchPollEnabled
     });
 
     showStatus("設定を保存しました！動画ページを更新すると反映されます。", "success");
@@ -148,12 +171,29 @@ document.addEventListener("DOMContentLoaded", async () => {
     showStatus("接続テスト中...", "success");
 
     try {
-      const response = await chrome.runtime.sendMessage({
+      const probe = {
         type: "TEST_API_KEY",
         engine: engine,
         apiKey: apiKey,
         apiType: apiType
-      });
+      };
+      let response;
+      try {
+        response = await chrome.runtime.sendMessage(probe);
+      } catch (firstErr) {
+        /**
+         * MV3 の Service Worker がスリープしていると最初の送信は未達で終わる。
+         * "Could not establish connection. Receiving end does not exist." は
+         * background に届いていない＝API 実呼び出し前なので再試行しても二重実行にならない。
+         * message port closed 系は応答が途中で切れた可能性が残るため、ここでは再試行しない。
+         */
+        const firstMsg = String((firstErr && firstErr.message) || firstErr || "");
+        if (!/could not establish connection[\s\S]*receiving end does not exist/i.test(firstMsg)) {
+          throw firstErr;
+        }
+        await new Promise((r) => setTimeout(r, 800));
+        response = await chrome.runtime.sendMessage(probe);
+      }
 
       if (response && response.success) {
         showStatus(response.message || "接続に成功しました！", "success");
