@@ -29,14 +29,15 @@ console.log("=== Deep Research / Limit Zero Guard ===\n");
 
 const DEEP = "deep-research-pro-preview";
 
-test("1. 一覧に deep-research があっても許可リスト積集合には入らない", () => {
+test("1. 一覧に deep-research があっても許可リスト積集合には入らない（Lite のみ）", () => {
   const api = [
     { name: `models/${DEEP}`, supportedGenerationMethods: ["generateContent"] },
     { name: "models/gemini-flash-latest", supportedGenerationMethods: ["generateContent"] }
   ];
   const out = sel.intersectAllowlistWithApiModels(api);
-  assert.deepStrictEqual(out, ["gemini-flash-latest"]);
+  assert.deepStrictEqual(out, [], "非 Lite は allowlist 積集合に入らない");
   assert.ok(!out.includes(DEEP));
+  assert.ok(out.every((id) => sel.isLiteCandidateId(id)), "積集合は Lite のみ");
 });
 
 test("2. 保存 active が deep-research なら起動時に無効化", () => {
@@ -58,15 +59,15 @@ test("3. 実ログの limit:0 は daily_quota ではなく free_tier_limit_zero"
   assert.notStrictEqual(daily.kind, "free_tier_limit_zero");
 });
 
-test("4. limit:0 モデルは retry 経過だけでは unblock しない", () => {
+test("4. limit:0 モデルは retry 経過だけでは unblock しない（非 Lite は元々候補外）", () => {
   const rt = sel.createGeminiModelRuntime({
-    listCache: { availableIds: ["gemini-flash-latest", DEEP] }
+    listCache: { availableIds: ["gemini-3.5-flash-lite", DEEP] }
   });
   sel.markModelUnavailable(rt, DEEP, "free_tier_limit_zero");
   assert.ok(sel.isModelPermanentlyUnavailable(rt, DEEP));
   assert.ok(sel.isModelBlocked(rt, DEEP));
-  const pick = sel.pickFirstUsableCandidate(rt, ["gemini-flash-latest", DEEP]);
-  assert.strictEqual(pick, "gemini-flash-latest");
+  const pick = sel.pickFirstUsableCandidate(rt, ["gemini-3.5-flash-lite", DEEP]);
+  assert.strictEqual(pick, "gemini-3.5-flash-lite");
 });
 
 test("5. 許可候補なしでは attempt order が空", () => {
@@ -80,12 +81,12 @@ test("5. 許可候補なしでは attempt order が空", () => {
   assert.deepStrictEqual(order, []);
 });
 
-test("6. snapshot が deep-research でも試行順に含めない", () => {
+test("6. snapshot が deep-research でも試行順に含めない（非 Lite も同様に除外）", () => {
   const rt = sel.createGeminiModelRuntime({
-    listCache: { availableIds: ["gemini-flash-latest"] }
+    listCache: { availableIds: ["gemini-flash-latest", "gemini-3.5-flash-lite"] }
   });
   const order = sel.buildModelAttemptOrder(rt, { snapshotModel: DEEP });
-  assert.deepStrictEqual(order, ["gemini-flash-latest"]);
+  assert.deepStrictEqual(order, ["gemini-3.5-flash-lite"]);
 });
 
 (async () => {

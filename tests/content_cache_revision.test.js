@@ -184,20 +184,21 @@ async function runAll() {
 
   await testAsync("10. rev-5 保存領域は rev-6 セッションで読まない", async () => {
     const path = "/episodes/rev5-bucket";
-    const settings = { style: "kotera", engine: "gemini", gemini_model: "gemini-flash-latest" };
+    const model = "gemini-flash-lite-latest";
+    const settings = { style: "kotera", engine: "gemini", gemini_model: model };
     content._setState({ userSettings: settings });
-    const r5Key = spCache.buildEpisodeCacheStorageKey(path, "kotera", "gemini", "gemini-flash-latest", 5);
+    const r5Key = spCache.buildEpisodeCacheStorageKey(path, "kotera", "gemini", model, 5);
     const r6Key = content.getEpisodeCacheKey(path, "kotera", settings);
     const line = { text: "Do not mix", speaker: null, multiSpeaker: false };
-  const composite = content.buildTranslationLookupKey(line, "kotera");
+    const composite = content.buildTranslationLookupKey(line, "kotera");
     storageData[r5Key] = content.attachCacheMetadata(
       { [composite]: "rev5の訳" },
-      { revision: 5, engine: "gemini", model: "gemini-flash-latest", style: "kotera", cacheKey: r5Key }
+      { revision: 5, engine: "gemini", model, style: "kotera", cacheKey: r5Key }
     );
     storageData[r6Key] = content.attachCacheMetadata({ [composite]: "rev6の訳" }, {
       revision: content.TRANSLATION_REVISION,
       engine: "gemini",
-      model: "gemini-flash-latest",
+      model,
       style: "kotera",
       cacheKey: r6Key,
       path

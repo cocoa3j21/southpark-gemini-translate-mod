@@ -51,16 +51,18 @@ test("2. 全候補が server_error で一時除外のみなら halt を掛けな
   );
 });
 
-test("3. 一時除外の期限後は再選択される", () => {
+test("3. 一時除外の期限後は最初の Lite が再選択される（非 Lite には落ちない）", () => {
   const rt = sel.createGeminiModelRuntime({ listCache: { availableIds: sel.candidateIdsInOrder(), at: 1 } });
   const now = Date.now();
   const IDS = sel.candidateIdsInOrder();
+  const firstLite = IDS.find(sel.isLiteCandidateId);
   for (const id of IDS) {
     sel.excludeModel(rt, id, now + 90000, "server_error");
   }
   assert.strictEqual(sel.pickFirstUsableCandidate(rt, IDS, now), null);
   const later = now + 90001;
-  assert.strictEqual(sel.pickFirstUsableCandidate(rt, IDS, later), IDS[0]);
+  assert.strictEqual(sel.pickFirstUsableCandidate(rt, IDS, later), firstLite);
+  assert.ok(sel.isLiteCandidateId(firstLite), "非 Lite が選ばれた");
 });
 
 test("4. 再試行待ちは長め＋ジッター（上限あり）", () => {
@@ -140,9 +142,14 @@ test("4. 再試行待ちは長め＋ジッター（上限あり）", () => {
     {}
   );
 
-  assert.strictEqual(res.usedModel, IDS[1], `usedModel=${res.usedModel}`);
-  assert.strictEqual(seenModels[0], IDS[0]);
-  assert.strictEqual(seenModels[1], IDS[1]);
+  // Lite 限定化により、初回送信は allowlist 内の最初の Lite（gemini-3.5-flash-lite）。
+  // 503 での切替先は次の Lite。非 Lite（gemini-flash-latest / gemini-2.5-flash）は送信されない。
+  const lites = IDS.filter(sel.isLiteCandidateId);
+  assert.strictEqual(seenModels[0], lites[0], `初回送信が非 Lite: ${seenModels[0]}`);
+  assert.strictEqual(seenModels[1], lites[1], `切替先が非 Lite: ${seenModels[1]}`);
+  assert.strictEqual(res.usedModel, lites[1], `usedModel=${res.usedModel}`);
+  assert.ok(seenModels.every((m) => sel.isLiteCandidateId(m)),
+    "非 Lite へ generateContent した: " + seenModels.join(","));
   assert.ok(!sel.isGeminiHalted(bg.geminiRuntime));
   console.log("  [PASS] 5. 503 で別モデルへ切り替わる");
   passed++;

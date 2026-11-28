@@ -18,17 +18,18 @@ function test(name, fn) {
 
 console.log("=== Gemini Model Selector ===\n");
 
-test("1. 候補順は許可リスト定義順", () => {
+test("1. 候補順は許可リスト定義順（Lite のみ）", () => {
   const ids = sel.candidateIdsInOrder();
   assert.deepStrictEqual(ids, [
-    "gemini-flash-latest",
+    "gemini-flash-lite-latest",
     "gemini-3.5-flash-lite",
-    "gemini-2.5-flash",
-    "gemini-2.0-flash-lite"
+    "gemini-2.5-flash-lite"
   ]);
+  assert.strictEqual(ids.length, 3);
+  assert.ok(ids.every((id) => sel.isLiteCandidateId(id)));
 });
 
-test("2. 一覧 API との積集合（generateContent のみ）", () => {
+test("2. 一覧 API との積集合（generateContent のみ、Lite allowlist）", () => {
   const api = [
     { name: "models/gemini-flash-latest", supportedGenerationMethods: ["generateContent"] },
     { name: "models/gemini-3.5-flash-lite", supportedGenerationMethods: ["generateContent"] },
@@ -36,22 +37,24 @@ test("2. 一覧 API との積集合（generateContent のみ）", () => {
     { name: "models/gemini-ultra-foo", supportedGenerationMethods: ["generateContent"] }
   ];
   const out = sel.intersectAllowlistWithApiModels(api);
-  assert.deepStrictEqual(out, ["gemini-flash-latest", "gemini-3.5-flash-lite", "gemini-2.0-flash-lite"]);
+  assert.deepStrictEqual(out, ["gemini-3.5-flash-lite"]);
+  assert.ok(out.every((id) => sel.isLiteCandidateId(id)));
 });
 
 test("2b. 候補パイプライン要約", () => {
   const rt = sel.createGeminiModelRuntime({
-    listCache: { availableIds: ["gemini-flash-latest"] }
+    listCache: { availableIds: ["gemini-3.5-flash-lite"] }
   });
-  sel.markModelUnavailable(rt, "gemini-flash-latest", "free_tier_limit_zero");
+  sel.markModelUnavailable(rt, "gemini-3.5-flash-lite", "free_tier_limit_zero");
   const report = sel.buildCandidatePipelineReport(rt, {
     ok: true,
     rawCount: 40,
-    intersectionIds: ["gemini-flash-latest", "gemini-2.5-flash-lite"],
+    intersectionIds: ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite"],
     pageCount: 1
   });
   assert.strictEqual(report.intersectionIds.length, 2);
-  assert.ok(report.blocks.some((b) => b.id === "gemini-flash-latest"));
+  assert.ok(report.intersectionIds.every((id) => sel.isLiteCandidateId(id)), "intersection に非 Lite が混入");
+  assert.ok(report.pickableIds.every((id) => sel.isLiteCandidateId(id)), "pickable に非 Lite が混入");
   assert.ok(sel.formatPipelineReportShort(report).includes("除外="));
 });
 

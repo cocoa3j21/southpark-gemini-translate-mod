@@ -258,7 +258,7 @@ async function run() {
 
   await test("7. ジョブ期限切れ：次モデル試行を始めない", async () => {
     bg.setGeminiRuntimeForTests({
-      listCache: { availableIds: ["gemini-flash-latest"] }
+      listCache: { availableIds: ["gemini-3.5-flash-lite"] }
     });
     let generateFetches = 0;
     global.fetch = async (url, opts) => {
@@ -268,7 +268,7 @@ async function run() {
           ok: true,
           json: async () => ({
             models: [{
-              name: "models/gemini-flash-latest",
+              name: "models/gemini-3.5-flash-lite",
               supportedGenerationMethods: ["generateContent"]
             }]
           })

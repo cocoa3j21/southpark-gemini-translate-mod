@@ -57,12 +57,13 @@ test("1c. 404 は従来どおり permanentUnavailable（本文に not found が�
   assert.strictEqual(cls.isRetryable, false);
 });
 
-test("2. 許可リストに gemini-3.5-flash-lite が入り、gemini-2.5-flash-lite は入らない", () => {
+test("2. 許可リストに Lite のみが入り、非 Lite は入らない", () => {
   const ids = sel.candidateIdsInOrder();
   assert.ok(ids.includes("gemini-3.5-flash-lite"));
-  assert.ok(!ids.includes("gemini-2.5-flash-lite"));
+  assert.ok(ids.every((id) => sel.isLiteCandidateId(id)), "allowlist に非 Lite が混入");
   assert.strictEqual(sel.isAllowlistedModelId("gemini-3.5-flash-lite"), true);
-  assert.strictEqual(sel.isAllowlistedModelId("gemini-2.5-flash-lite"), false);
+  assert.strictEqual(sel.isAllowlistedModelId("gemini-flash-latest"), false, "非 Lite は許可リストに入らない");
+  assert.strictEqual(sel.isAllowlistedModelId("gemini-2.5-flash"), false, "非 Lite は許可リストに入らない");
 });
 
 (async () => {

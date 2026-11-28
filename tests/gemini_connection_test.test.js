@@ -24,10 +24,15 @@ console.log("=== Gemini Connection Test UX ===\n");
 (async () => {
   global.fetch = async (url) => {
     if (String(url).includes("/models?")) {
+      const m = String(url).match(/models\?[^#]*key=([^&]*)/);
+      global.__fetchedModels = (global.__fetchedModels || "") + (m ? m[1] : "");
       return {
         ok: true,
         json: async () => ({
           models: [
+            { name: "models/gemini-flash-lite-latest", supportedGenerationMethods: ["generateContent"] },
+            { name: "models/gemini-3.5-flash-lite", supportedGenerationMethods: ["generateContent"] },
+            { name: "models/gemini-2.5-flash-lite", supportedGenerationMethods: ["generateContent"] },
             { name: "models/gemini-flash-latest", supportedGenerationMethods: ["generateContent"] }
           ]
         })
@@ -38,8 +43,11 @@ console.log("=== Gemini Connection Test UX ===\n");
   bg.setGeminiRuntimeForTests({});
   const ok = await bg.handleTestApiKey({ engine: "gemini", apiKey: "fake-key" });
   assert.ok(ok.message.includes("接続成功・モデル選択済み"));
-  assert.strictEqual(ok.activeModel, "gemini-flash-latest");
+  assert.strictEqual(ok.activeModel, "gemini-flash-lite-latest");
   assert.ok(!ok.message.includes("null"));
+  // 非 Lite 宛ての fetch は 0 件であること（handleTestApiKey は allowlist 積集合のみを使用）
+  const fetched = String(global.__fetchedModels || "");
+  assert.ok(!fetched.includes("gemini-flash-latest"), "非 Lite 宛ての fetch があった");
   await test("1. 選択成功時は翻訳可能扱いにしない明示文言", async () => {});
 
   global.fetch = async () => {
@@ -87,8 +95,27 @@ console.log("=== Gemini Connection Test UX ===\n");
     }
     throw new Error("unexpected");
   };
+  global.fetch = async (url) => {
+    if (String(url).includes("/models?")) {
+      return {
+        ok: true,
+        json: async () => ({
+          models: [
+            { name: "models/gemini-flash-lite-latest", supportedGenerationMethods: ["generateContent"] },
+            { name: "models/gemini-3.5-flash-lite", supportedGenerationMethods: ["generateContent"] },
+            { name: "models/gemini-2.5-flash-lite", supportedGenerationMethods: ["generateContent"] }
+          ]
+        })
+      };
+    }
+    throw new Error("unexpected");
+  };
   bg.setGeminiRuntimeForTests({
-    unavailableModels: { "gemini-flash-latest": { reason: "free_tier_limit_zero", since: 1 } },
+    unavailableModels: {
+      "gemini-flash-lite-latest": { reason: "free_tier_limit_zero", since: 1 },
+      "gemini-3.5-flash-lite": { reason: "free_tier_limit_zero", since: 1 },
+      "gemini-2.5-flash-lite": { reason: "free_tier_limit_zero", since: 1 }
+    },
     listCache: null
   });
   try {

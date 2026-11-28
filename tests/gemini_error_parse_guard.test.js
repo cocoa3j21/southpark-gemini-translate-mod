@@ -11,7 +11,7 @@ let fetchCalls = 0;
 global.fetch = async (url) => {
   fetchCalls++;
   const u = String(url);
-  if (u.includes("gemini-2.5-flash:")) {
+  if (u.includes("gemini-3.5-flash-lite:")) {
     const body = JSON.stringify({
       error: {
         code: 429,
@@ -27,7 +27,7 @@ global.fetch = async (url) => {
     });
     return { ok: false, status: 429, headers: { get: () => null }, async text() { return body; } };
   }
-  if (u.includes("gemini-3.5-flash-lite:")) {
+  if (u.includes("gemini-2.5-flash-lite:")) {
     return {
       ok: true,
       status: 200,
@@ -109,13 +109,13 @@ console.log("=== Gemini Error / Parse Guard ===\n");
     assert.strictEqual(cls.isRetryable, false);
   });
 
-  await test("5. flash 日次429→lite 不正応答: 送信2回・最終モデル一致・再試行不可", async () => {
+  await test("5. lite 日次429→次のlite 不正応答: 送信2回・最終モデル一致・再試行不可", async () => {
     fetchCalls = 0;
     const now = Date.now();
     bg.setGeminiRuntimeForTests({
-      activeModelId: "gemini-2.5-flash",
+      activeModelId: "gemini-3.5-flash-lite",
       listCache: {
-        availableIds: ["gemini-2.5-flash", "gemini-3.5-flash-lite"]
+        availableIds: ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite"]
       }
     });
     const lineMeta = [{ requestId: "rid1", id: "1", speaker: null, multiSpeaker: false }];
@@ -129,18 +129,18 @@ console.log("=== Gemini Error / Parse Guard ===\n");
         true,
         null,
         null,
-        { snapshotModel: "gemini-2.5-flash" }
+        { snapshotModel: "gemini-3.5-flash-lite" }
       );
       assert.fail("expected throw");
     } catch (e) {
       assert.strictEqual(fetchCalls, 2);
-      assert.strictEqual(e.attemptedModelId, "gemini-3.5-flash-lite");
+      assert.strictEqual(e.attemptedModelId, "gemini-2.5-flash-lite");
       assert.strictEqual(e.parseReason, "invalid_row");
       assert.strictEqual(e.failureStage, "gemini_keyed_parse");
       assert.strictEqual(e.isRetryable, false);
-      assert.deepStrictEqual(e.geminiModelsAttempted, ["gemini-2.5-flash", "gemini-3.5-flash-lite"]);
+      assert.deepStrictEqual(e.geminiModelsAttempted, ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite"]);
       assert.strictEqual(e.geminiHttpSendCount, 2);
-      const until = bg.geminiRuntime.excludedUntil.get("gemini-2.5-flash");
+      const until = bg.geminiRuntime.excludedUntil.get("gemini-3.5-flash-lite");
       assert.ok(typeof until === "number");
       assert.ok(until > now + 58000 * 1000);
     }

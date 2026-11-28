@@ -97,7 +97,7 @@ test("5. モデル不一致応答は受理しない", () => {
   const res = content.acceptBatchTranslationResult(snapshot, items, session, {
     success: true,
     translationsKeyed: [{ requestId: items[0].requestId, text: "やあ" }],
-    usedModel: "gemini-3.5-flash-lite"
+    usedModel: "gemini-2.0-flash-lite"
   });
   assert.strictEqual(res.accepted, false);
   assert.strictEqual(res.reason, "model_mismatch");

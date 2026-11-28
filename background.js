@@ -9,6 +9,7 @@ if (typeof importScripts === "function") {
   importScripts("batch_response_contract.js");
   importScripts("context_translation_plan.js");
   importScripts("deepl_client.js");
+  importScripts("gemini_safety_recovery.js");
 } else if (typeof require === "function") {
   globalThis.SpGeminiModelSelector = require("./gemini_model_selector.js");
   globalThis.SpGeminiSendPace = require("./gemini_send_pace.js");
@@ -18,6 +19,20 @@ if (typeof importScripts === "function") {
   globalThis.SpBatchResponseContract = require("./batch_response_contract.js");
   globalThis.SpContextTranslationPlan = require("./context_translation_plan.js");
   globalThis.SpDeepLClient = require("./deepl_client.js");
+  globalThis.SpGeminiSafetyRecovery = require("./gemini_safety_recovery.js");
+}
+
+const spSafetyRec =
+  typeof SpGeminiSafetyRecovery !== "undefined"
+    ? SpGeminiSafetyRecovery
+    : typeof require === "function"
+      ? require("./gemini_safety_recovery.js")
+      : null;
+
+function pickHarassmentHateFromRatings(safetyRatings) {
+  return spSafetyRec && typeof spSafetyRec.pickHarassmentHateFromRatings === "function"
+    ? spSafetyRec.pickHarassmentHateFromRatings(safetyRatings)
+    : { harassment: null, hateSpeech: null };
 }
 
 const spDeepL =
@@ -32,6 +47,1630 @@ function getBatchResponseContract() {
   return null;
 }
 console.log("[SouthPark-AI] Background Service Worker loaded. Version: 2.2.4");
+
+/**
+ * 診断ログを chrome.storage.local に保存する（コンソールには出さない）。
+ * diagOnBg() が true のときのみ保存する。
+ * 保持件数は content.js と同じ 1500（500 だと render 量で観測窓が短くなる）。
+ */
+const SP_DIAG_MAX_ENTRIES = 1500;
+
+async function spDiagBgLog(stage, data = {}) {
+  try {
+    const diagData = await chrome.storage.local.get("sp_diag");
+    if (!diagData || diagData.sp_diag !== true) return;
+    const existing = await chrome.storage.local.get("sp_diag_logs_v1");
+    let logs = [];
+    if (
+      existing &&
+      existing.sp_diag_logs_v1 &&
+      Array.isArray(existing.sp_diag_logs_v1.logs)
+    ) {
+      logs = existing.sp_diag_logs_v1.logs;
+    }
+    const entry = {
+      ts: Date.now(),
+      stage,
+      ...data,
+      /** 発火元のステージ名（payload の stage で上書きされない別枠・content 側と同一方針） */
+      emitStage: stage
+    };
+    logs.push(entry);
+    if (logs.length > SP_DIAG_MAX_ENTRIES) {
+      logs = logs.slice(-SP_DIAG_MAX_ENTRIES);
+    }
+    await chrome.storage.local.set({
+      sp_diag_logs_v1: {
+        logs,
+        meta: {
+          createdAt: Date.now(),
+          maxEntries: SP_DIAG_MAX_ENTRIES,
+          extensionVersion: "2.2.4"
+        }
+      }
+    });
+  } catch (_e) {
+    // ストレージエラーは無視して処理を継続する
+  }
+}
+
+/** sp_diag 時に storage とコンソールへ同じペイロードを出す（テストの findDiag 互換） */
+const SP_DIAG_CONSOLE_TAGS = {
+  "model-exclude-diag": "[SouthPark-AI][model-exclude-diag]",
+  "model-exclude-summary": "[SouthPark-AI][model-exclude-summary]",
+  "runtime-reason-trace": "[SouthPark-AI][runtime-reason-trace]",
+  "gemini-content-block": "[SouthPark-AI][gemini-content-block]",
+  "gemini-safety-recovery": "[SouthPark-AI][gemini-safety-recovery]",
+  "gemini-safety-cue-retry": "[SouthPark-AI][gemini-safety-cue-retry]"
+};
+
+async function spDiagEmit(stage, data = {}) {
+  await spDiagBgLog(stage, data);
+  const tag = SP_DIAG_CONSOLE_TAGS[stage];
+  if (!tag) return;
+  try {
+    if (typeof chrome === "undefined" || !chrome.storage || !chrome.storage.local) return;
+    const diagData = await chrome.storage.local.get("sp_diag");
+    if (!diagData || diagData.sp_diag !== true) return;
+    console.info(tag, data);
+  } catch (_e) {
+    // noop
+  }
+}
+
+function snapshotGeminiReasonContext() {
+  const halt = geminiRuntime && geminiRuntime.geminiHalt ? geminiRuntime.geminiHalt : null;
+  return {
+    lastSwitchReason: geminiRuntime.lastSwitchReason || null,
+    lastSwitchAt: geminiRuntime.lastSwitchAt || null,
+    activeModelId: geminiRuntime.activeModelId || null,
+    geminiHaltActive: !!(halt && halt.active === true),
+    geminiHaltDetail: halt && halt.detail ? halt.detail : null
+  };
+}
+
+function traceRuntimeReasonUpdate(trigger, detail = {}) {
+  void spDiagEmit("runtime-reason-trace", {
+    trigger,
+    ...snapshotGeminiReasonContext(),
+    ...detail
+  });
+}
+
+function getGeminiCacheTokenForDiag() {
+  const spGem = typeof SpGeminiStandardModel !== "undefined" ? SpGeminiStandardModel : null;
+  return spGem && typeof spGem.geminiModelTokenForCache === "function"
+    ? spGem.geminiModelTokenForCache({ engine: "gemini" })
+    : null;
+}
+
+/** sp_diag 時: アクティブ Lite 切替（キャッシュトークンは固定のまま） */
+async function logModelSwitchDiag(prevId, nextId, reason) {
+  if (prevId === nextId) return;
+  const cacheToken = getGeminiCacheTokenForDiag();
+  const payload = {
+    prevModelId: prevId || null,
+    nextModelId: nextId || null,
+    switchReason: reason || null,
+    cacheToken: cacheToken || null,
+    cacheTokenUnchangedByActiveSwitch: true
+  };
+  void spDiagBgLog("model-switch", payload);
+  try {
+    if (typeof chrome === "undefined" || !chrome.storage || !chrome.storage.local) return;
+    const diagData = await chrome.storage.local.get("sp_diag");
+    if (diagData && diagData.sp_diag === true) {
+      console.info("[SouthPark-AI][model-switch]", payload);
+    }
+  } catch (_e) {
+    // noop
+  }
+}
+
+/**
+ * 字幕欠落の 1回キャプチャ（Service Worker コンソールから直接呼ぶ）。
+ *
+ *   await spgtCaptureSubtitleGap()
+ *   copy(JSON.stringify(self.__spgtCapture))
+ *
+ * MV3 では SW からの chrome.runtime.sendMessage は自分の onMessage に届かないため、
+ * chrome.storage.local を直接読む。content / background のログは無ロックの
+ * read-modify-write（500件 FIFO）なので、採取は「切れた直後」に行うこと。
+ *
+ * 層判定:
+ *   A_送信履歴なし    : どの batch-* にも出ない → halt / 除外 / 送信停止 / enqueue
+ *   B_送信したが失敗  : batch-fail.cueIds か partial の missingCueIds に出る
+ *   C_受理したが未保存 : accept 済みなのに sp_cache_r* の cueId 集合に無い
+ *   D_保存済みで未描画 : cache に有るのに render / render-empty で出ていない
+ */
+/** storage.local の上限（manifest に unlimitedStorage 無し = Chrome既定 10 MiB） */
+const STORAGE_LOCAL_QUOTA_BYTES = 10 * 1024 * 1024;
+
+/**
+ * 桶キー `sp_cache_r{rev}_{encPath}_{engine}_{encModel}_{style}_{ctx}` を構成に戻す。
+ * path は encodeURIComponent 済みで "_" を含む可能性があるため、
+ * 形が確定している末尾（ctx / style / engine）から逆向きに切り出す。
+ * @returns {{rev:number|null, path:string, engine:string, model:string, style:string, ctx:string}|null}
+ */
+function parseCacheKeyShape(key) {
+  const s = String(key || "");
+  const prefix = "sp_cache_r";
+  if (s.indexOf(prefix) !== 0) return null;
+  // "sp_cache_r11_..." の rev は prefix 直後の数字。
+  // s.indexOf("_") を素で引くと "sp_cache" の "_" に当たって path が壊れる。
+  const sep = s.indexOf("_", prefix.length);
+  if (sep < 0) return null;
+  const rev = Number(s.slice(prefix.length, sep));
+  if (!Number.isFinite(rev)) return null;
+  const tail = s.slice(sep + 1).split("_");
+  if (tail.length < 5) return null;
+  const ctx = tail[tail.length - 1];
+  const style = tail[tail.length - 2];
+  const modelEnc = tail[tail.length - 3];
+  const engine = tail[tail.length - 4];
+  const pathEnc = tail.slice(0, tail.length - 4).join("_");
+  if (!/^ctx[01]$/.test(ctx)) return null;
+  if (engine !== "gemini" && engine !== "deepl") return null;
+  const decode = (v) => {
+    try {
+      return decodeURIComponent(String(v));
+    } catch (e) {
+      return String(v);
+    }
+  };
+  return {
+    rev: Number.isFinite(rev) ? rev : null,
+    path: decode(pathEnc),
+    engine,
+    model: decode(modelEnc),
+    style,
+    ctx
+  };
+}
+/**
+ * 同一 cueId の複数 lineKey を比較し、「どの field が違うか」を型分けする。
+ *
+ * lineKey は FIELD_SEP(\x1e) 区切りで
+ *   contract 形式: cue | cueId | start | end | speaker | multiSpeaker [| ctxfp | fingerprint]
+ *   lookup 形式  : cue | cueId | speaker | ...
+ * を持つ。実測で cueId・start・end が同一なのに key が複数ある場合、
+ * 差は ctxfp（文脈指紋）だけである可能性が高い。その場合、訳文は同一で
+ * 「隣接 cue の窓がズレた世代」が古い key として残り続けていることになる。
+ *
+ * @param {string[]} lineKeys
+ * @param {Function} transOf lineKey -> trans 文字列
+ * @returns {{type:string, diffIdx:number[], lenMismatch:boolean, fpPresenceMismatch:boolean, fpValueDiffers:boolean, transSame:boolean, transCount:number}}
+ */
+function stripFpTail(parts) {
+  const at = parts.indexOf("ctxfp");
+  if (at < 0) return { head: parts.join("\x1e"), hasFp: false, fp: null };
+  const head = parts.slice(0, at).join("\x1e");
+  const rest = parts.slice(at + 2).join("\x1e");
+  return {
+    head: rest ? head + "\x1e" + rest : head,
+    hasFp: true,
+    fp: parts[at + 1] != null ? String(parts[at + 1]) : ""
+  };
+}
+
+function classifyLineKeyVariants(lineKeys, transOf) {
+  const arr = (Array.isArray(lineKeys) ? lineKeys : []).map((s) => String(s).split("\x1e"));
+  const out = {
+    type: "unknown",
+    diffIdx: [],
+    lenMismatch: false,
+    fpPresenceMismatch: false,
+    fpValueDiffers: false,
+    transSame: false,
+    transCount: 0
+  };
+  if (arr.length < 2) return out;
+  const base = arr[0];
+  const diff = new Set();
+  for (let i = 1; i < arr.length; i++) {
+    const p = arr[i];
+    if (p.length !== base.length) out.lenMismatch = true;
+    const n = Math.max(p.length, base.length);
+    for (let f = 0; f < n; f++) {
+      if (String(p[f]) !== String(base[f])) diff.add(f);
+    }
+  }
+  out.diffIdx = Array.from(diff).sort((a, b) => a - b);
+
+  // ctxfp の有無／値だけを除外して本体が一致するなら「ctxfp 違いのみ」。
+  // 旧実装は rows[0] に ctxfp が付いている場合だけ判定しており、
+  // rows[0] が ctxfp 無し旧キーだと mixed に落ちていた（実測 mixed=2086 と lenMismatch=2086 が一致した原因）。
+  const norm = arr.map(stripFpTail);
+  const heads = new Set(norm.map((n) => n.head));
+  const fpFlags = new Set(norm.map((n) => (n.hasFp ? 1 : 0)));
+  const fps = new Set(norm.filter((n) => n.hasFp).map((n) => n.fp));
+  /**
+   * ctxfp 有無の混在は**残存カスではない**。Fix 4a が「ベースキー（ctxfp なし）へも別名保存」
+   * した結果で、読みは ctxfp 付き → ベースの順に引くため、このベースキーを消すと
+   * ctxfp ドリフト時の救済が死んで字幕が落ちる（＝過去の不具合を自分で再現する）。
+   * よって保持数は「ベースキー 1 個 + ctxfp キー 1 個」を下限にする。
+   */
+  out.hasBaseAlias = norm.some((n) => !n.hasFp);
+  out.hasFpKey = norm.some((n) => n.hasFp);
+  out.keepAtLeast = (out.hasBaseAlias ? 1 : 0) + (out.hasFpKey ? 1 : 0);
+  if (out.diffIdx.length === 0) {
+    out.type = "identical_key";
+  } else if (heads.size === 1) {
+    out.fpPresenceMismatch = fpFlags.size > 1;
+    out.fpValueDiffers = fps.size > 1;
+    out.type = "ctxfp_only";
+  } else {
+    const ctxfpAt = base.indexOf("ctxfp");
+    const only = (set) => out.diffIdx.every((f) => set.indexOf(f) >= 0);
+    if (ctxfpAt >= 0 && only([ctxfpAt, ctxfpAt + 1])) out.type = "ctxfp_only";
+    else if (only([2, 3])) out.type = "time_drift";
+    else if (only([4, 5])) out.type = "speaker_drift";
+    else out.type = "mixed";
+  }
+
+  const transSet = new Set();
+  for (const k of lineKeys) {
+    const t = transOf ? transOf(k) : "";
+    if (typeof t === "string" && t) transSet.add(t);
+  }
+  out.transCount = transSet.size;
+  out.transSame = transSet.size === 1;
+  return out;
+}
+
+
+
+/**
+ * 桶の整理（**dry-run 既定**）。
+ *
+ * 実重複＝同一 (rev / path / engine / style / ctx) グループ内で同一 cueId が複数桶に保存されている状態。
+ * 兄弟桶フォールバック（Fix 3a）や rebind 時のメモリ保持（Fix 2）が live 桶へ同じ訳を写すため、
+ * モデル切替のたびに積み上がる。放置すると storage.local（unlimitedStorage 無し＝10 MiB 上限）を
+ * 圧迫し、保存失敗 → リロードで訳が消える事故の遠因になる。
+ *
+ * 安全性:
+ *  - primary（live モデルの桶、無ければ持行数の多い桶）は**絶対に触らない**
+ *  - 除去対象は **訳文（trans）が同一の行だけ**。訳が違う行＝別モデルの言い回しは保持し、
+ *    apply:true でも消さない
+ *  - 空になる桶だけキーごと削除する。非 cue_v2 / キー解釈不能（legacy）は対象外
+ *  - apply が false の間はこの関数は一切書き込まない
+ *
+ * @param {{apply?: boolean, liveModel?: string, limitGroups?: number}} opts
+ * @returns {Promise<object>} 実行計画（apply===false は提案のみ）
+ */
+async function spgtPruneStaleBuckets(opts) {
+  const o = opts || {};
+  const apply = o.apply === true;
+  const res = {
+    ok: true,
+    at: new Date().toISOString(),
+    applied: apply,
+    scannedBuckets: 0,
+    groupsInMulti: 0,
+    bucketsInMulti: 0,
+    prunableEntries: 0,
+    prunableBytes: 0,
+    variantKeptEntries: 0,
+    emptiedBuckets: 0,
+    removedKeys: [],
+    rewrittenKeys: [],
+    groups: [],
+    notes: []
+  };
+  let all = {};
+  try {
+    all = (await chrome.storage.local.get(null)) || {};
+  } catch (e) {
+    res.ok = false;
+    res.notes.push("storage 読み取り失敗: " + e.message);
+    return res;
+  }
+  const cacheKeys = Object.keys(all).filter((k) => k.indexOf("sp_cache_r") === 0);
+  res.scannedBuckets = cacheKeys.length;
+  if (!cacheKeys.length) {
+    res.notes.push("対象の桶がありません（sp_cache_r* 無し）＝整理不要");
+    return res;
+  }
+
+  const groups = new Map();
+  let skippedLegacy = 0;
+  for (const key of cacheKeys) {
+    const shape = parseCacheKeyShape(key);
+    if (!shape) {
+      skippedLegacy++;
+      continue;
+    }
+    const payload = all[key] || {};
+    if (payload.__format !== "cue_v2" || !payload.lines || typeof payload.lines !== "object") continue;
+    const gk = [shape.rev, shape.path, shape.engine, shape.style, shape.ctx].join("|");
+    if (!groups.has(gk)) groups.set(gk, []);
+    groups.get(gk).push({
+      key,
+      shape,
+      payload,
+      /** 桶の選定はキー文字列で行うので、primary 判定もキー側モデル基準にする */
+      model: shape.model || payload.__model || "(model無し)",
+      payloadModel: payload.__model || null,
+      modelMismatch: !!(payload.__model && shape.model && payload.__model !== shape.model),
+      entries: Object.keys(payload.lines).length
+    });
+  }
+  if (skippedLegacy) res.notes.push("キー解釈不能（legacy 混入）" + skippedLegacy + " 件は対象外");
+
+  /** キー側モデルと payload.__model の不一致（primary 判定はキー側を使う） */
+  const mismatchRows = [];
+  for (const rows of groups.values()) {
+    for (const r of rows) {
+      if (r.modelMismatch) {
+        mismatchRows.push({ key: String(r.key).slice(0, 120), keyModel: r.shape.model, payloadModel: r.payloadModel });
+      }
+    }
+  }
+  res.modelMismatchBuckets = mismatchRows.length;
+  res.modelMismatchSamples = mismatchRows.slice(0, 5);
+  if (mismatchRows.length) {
+    res.notes.push(
+      "桶キーのモデルと payload.__model の不一致 " + mismatchRows.length +
+        " 個（primary 判定・グループ化はキー側モデルを使用。訳の削除は行わない）"
+    );
+  }
+
+  const liveModel = typeof o.liveModel === "string" && o.liveModel
+    ? o.liveModel
+    : (spModelSel ? spModelSel.getActiveModelId(geminiRuntime) : null);
+  const limit = typeof o.limitGroups === "number" ? o.limitGroups : 40;
+  const multi = Array.from(groups.values()).filter((rows) => rows.length >= 2);
+  res.groupsInMulti = multi.length;
+  res.bucketsInMulti = multi.reduce((n, rows) => n + rows.length, 0);
+
+  for (const rows of multi.slice(0, limit)) {
+    const sorted = rows.slice().sort((a, b) => {
+      const la = liveModel && a.model === liveModel ? 1 : 0;
+      const lb = liveModel && b.model === liveModel ? 1 : 0;
+      if (la !== lb) return lb - la;
+      if (b.entries !== a.entries) return b.entries - a.entries;
+      return a.key < b.key ? -1 : 1;
+    });
+    const primary = sorted[0];
+    const primaryLines = primary.payload.lines;
+    const group = {
+      path: primary.shape.path,
+      engine: primary.shape.engine,
+      style: primary.shape.style,
+      ctx: primary.shape.ctx,
+      rev: primary.shape.rev,
+      primaryModel: primary.model,
+      primaryIsLive: !!(liveModel && primary.model === liveModel),
+      stale: []
+    };
+
+    for (const row of sorted.slice(1)) {
+      const dropKeys = [];
+      let variant = 0;
+      for (const lineKey of Object.keys(row.payload.lines)) {
+        const mine = row.payload.lines[lineKey];
+        const theirs = Object.prototype.hasOwnProperty.call(primaryLines, lineKey) ? primaryLines[lineKey] : null;
+        const myTrans = mine && typeof mine.trans === "string" ? mine.trans : "";
+        const theirTrans = theirs && typeof theirs.trans === "string" ? theirs.trans : "";
+        if (myTrans && theirTrans && myTrans === theirTrans) dropKeys.push(lineKey);
+        else variant++;
+      }
+      res.variantKeptEntries += variant;
+      if (!dropKeys.length) continue;
+
+      let bytes = 0;
+      for (const k of dropKeys) bytes += k.length + JSON.stringify(row.payload.lines[k] || {}).length;
+      res.prunableEntries += dropKeys.length;
+      res.prunableBytes += bytes;
+      const becomesEmpty = dropKeys.length === row.entries;
+      if (becomesEmpty) res.emptiedBuckets++;
+      group.stale.push({
+        model: row.model,
+        payloadModel: row.payloadModel,
+        modelMismatch: row.modelMismatch,
+        entries: row.entries,
+        prunable: dropKeys.length,
+        variantKept: variant,
+        bytes,
+        becomesEmpty
+      });
+
+      if (!apply) continue;
+      try {
+        if (becomesEmpty) {
+          await chrome.storage.local.remove(row.key);
+          res.removedKeys.push(row.key);
+        } else {
+          const kept = {};
+          for (const k of Object.keys(row.payload.lines)) {
+            if (!dropKeys.includes(k)) kept[k] = row.payload.lines[k];
+          }
+          const nextPayload = { ...row.payload, lines: kept };
+          await chrome.storage.local.set({ [row.key]: nextPayload });
+          row.payload = nextPayload;
+          res.rewrittenKeys.push(row.key);
+        }
+      } catch (e) {
+        res.ok = false;
+        res.notes.push("書き込み失敗 " + row.key.slice(0, 48) + ": " + e.message);
+      }
+    }
+    if (group.stale.length) res.groups.push(group);
+  }
+
+  if (multi.length > limit) {
+    res.notes.push("重複グループが " + multi.length + " 件あり、先頭 " + limit + " 件だけ処理（残 " + (multi.length - limit) + " 件）");
+  }
+  res.notes.push(
+    (apply ? "適用済み: " : "dry-run（書き込みゼロ）: ") +
+      "除去候補 " + res.prunableEntries + " 行 / " + Math.round(res.prunableBytes / 1024) + " KiB、" +
+      "空になる桶 " + res.emptiedBuckets + " 個、訳が違い保持 " + res.variantKeptEntries + " 行"
+  );
+  if (!apply && res.prunableEntries > 0) {
+    res.notes.push("適用するなら: await spgtPruneStaleBuckets({ apply: true })");
+  }
+  if (res.prunableEntries === 0 && res.bucketsInMulti > 0) {
+    res.notes.push("除去候補ゼロ＝複数桶だが訳がすべて違う（variant）。整理しても容量は減りません");
+  }
+  return res;
+}
+
+async function spgtCaptureSubtitleGap(opts) {
+  const o = opts || {};
+  const LOG_LIMIT = typeof o.logLimit === "number" ? o.logLimit : 1500;
+  const CUE_SAMPLE = typeof o.cueSample === "number" ? o.cueSample : 60;
+  const res = { capturedAt: new Date().toISOString(), ok: true, notes: [] };
+
+  let all = {};
+  try {
+    all = (await chrome.storage.local.get(null)) || {};
+  } catch (e) {
+    res.ok = false;
+    res.notes.push("storage 読み取り失敗: " + e.message);
+  }
+  res.diagEnabled = all.sp_diag === true;
+  if (!res.diagEnabled) res.notes.push("sp_diag が OFF → ログが蓄積されていません");
+
+  /**
+   * storage.local の実使用量。manifest に unlimitedStorage が無いので上限は 10 MiB。
+   * 桶は増える一方で削除経路が popup の全消ししかないため、使用量を常時見る。
+   */
+  res.storageQuotaBytes = STORAGE_LOCAL_QUOTA_BYTES;
+  try {
+    if (chrome.storage.local.getBytesInUse) {
+      res.storageBytesInUse = await chrome.storage.local.getBytesInUse(null);
+    }
+  } catch (e) {
+    res.storageBytesInUse = null;
+    res.notes.push("getBytesInUse 失敗: " + e.message);
+  }
+
+  const bucket = all.sp_diag_logs_v1;
+  const logs = bucket && Array.isArray(bucket.logs) ? bucket.logs : [];
+  res.logCount = logs.length;
+  res.logWindow = logs.length
+    ? { from: new Date(logs[0].ts).toISOString(), to: new Date(logs[logs.length - 1].ts).toISOString() }
+    : null;
+
+  const byStage = {};
+  let legacyUntagged = 0;
+  for (const e of logs.slice(-LOG_LIMIT)) {
+    // emitStage が正。旧版ログは stage を使う（payload の stage に汚染され得る）
+    const key = e && (e.emitStage || e.stage);
+    if (!key) continue;
+    if (!e.emitStage) legacyUntagged++;
+    (byStage[key] = byStage[key] || []).push(e);
+  }
+  if (legacyUntagged) {
+    res.notes.push("emitStage 無しログが " + legacyUntagged + " 件＝拡張の再読込前の採取です（stage 名が payload に汚染されている可能性）");
+  }
+  res.stageCounts = Object.keys(byStage).sort().reduce((m, k) => ((m[k] = byStage[k].length), m), {});
+
+  const idsOf = (e, f) => (e && Array.isArray(e[f]) ? e[f].filter(Boolean) : []);
+  const acceptedCueIds = new Set((byStage["batch-accept"] || []).flatMap((e) => idsOf(e, "cueIds")));
+  const failedCueIds = new Set((byStage["batch-fail"] || []).flatMap((e) => idsOf(e, "cueIds")));
+  const partialMissing = new Set((byStage["batch-partial-accept"] || []).flatMap((e) => idsOf(e, "missingCueIds")));
+  res.accept = {
+    acceptedCueCount: acceptedCueIds.size,
+    failedCueCount: failedCueIds.size,
+    partialMissingCueCount: partialMissing.size,
+    partialDetail: (byStage["batch-partial-accept"] || []).slice(-6).map((e) => ({
+      ts: new Date(e.ts).toISOString(),
+      acceptedCount: e.acceptedCount,
+      missingCount: e.missingCount,
+      missingCueIds: idsOf(e, "missingCueIds").slice(0, CUE_SAMPLE)
+    }))
+  };
+  res.failures = (byStage["batch-fail"] || []).slice(-10).map((e) => ({
+    ts: new Date(e.ts).toISOString(),
+    failStage: e.stage,
+    kind: e.geminiErrorKind,
+    status: e.status,
+    requestModel: e.requestModel,
+    responseModel: e.responseModel,
+    modelsAttempted: e.geminiModelsAttempted,
+    retryAfterMs: e.retryAfterMs,
+    cueIds: idsOf(e, "cueIds").slice(0, CUE_SAMPLE),
+    msg: e.messageHead
+  }));
+
+  const reports = byStage["untranslated-report"] || [];
+  const lastReport = reports.length ? reports[reports.length - 1] : null;
+  res.untranslated = lastReport
+    ? { episode: lastReport.episode, count: lastReport.count, items: (lastReport.items || []).slice(0, 120) }
+    : null;
+  res.untranslatedReportCount = reports.length;
+
+  res.renderTail = (byStage.render || []).slice(-6).map((e) => ({
+    ts: new Date(e.ts).toISOString(),
+    currentTime: e.currentTime,
+    shownCueIds: e.shownCueIds,
+    translatedFlags: e.translatedFlags,
+    resolveOutcomes: e.resolveOutcomes,
+    resolveSources: e.displayResolveSources
+  }));
+  res.renderEmptyTail = (byStage["render-empty"] || []).slice(-8).map((e) => ({
+    ts: new Date(e.ts).toISOString(),
+    currentTime: e.currentTime,
+    reason: e.reason,
+    builtCount: e.builtCount,
+    visibleCount: e.visibleCount,
+    haltActive: e.haltActive,
+    isCacheLoaded: e.isCacheLoaded,
+    displayMode: e.displayMode,
+    overlay: e.overlayControlsSubs,
+    activeCues: e.activeCues
+  }));
+  res.displaySkipReasons = (byStage["display-cue-skip"] || []).reduce((m, e) => {
+    m[e.reason] = (m[e.reason] || 0) + 1;
+    return m;
+  }, {});
+  res.holdMiss = (byStage["hold-miss"] || []).length;
+  res.cacheRebind = (byStage["cache-rebind"] || []).slice(-5);
+  res.cacheTokenTail = (byStage["cache-token"] || []).slice(-4);
+  const rt = all.sp_gemini_runtime_v1 || null;
+  const isLite = (id) =>
+    spModelSel && typeof spModelSel.isLiteCandidateId === "function"
+      ? spModelSel.isLiteCandidateId(id)
+      : typeof id === "string" && /^gemini-/i.test(id) && /lite/i.test(id);
+  if (rt) {
+    const avail = rt.listCache && Array.isArray(rt.listCache.availableIds) ? rt.listCache.availableIds : [];
+    /** lite を含むが別モダリティ専用（翻訳に使うと 429→桶移動→字幕消失） */
+    const nonTranslationLite = avail.filter(
+      (id) =>
+        typeof id === "string" &&
+        /^gemini-/i.test(id) &&
+        /lite/i.test(id) &&
+        !!(spModelSel && typeof spModelSel.isNonTranslationLiteVariant === "function" &&
+          spModelSel.isNonTranslationLiteVariant(id))
+    );
+    res.runtime = {
+      activeModelId: rt.activeModelId || null,
+      halted: !!(rt.geminiHalt && rt.geminiHalt.active),
+      haltReason: (rt.geminiHalt && rt.geminiHalt.reason) || null,
+      haltDetail: (rt.geminiHalt && rt.geminiHalt.detail) || null,
+      lastSwitchReason: rt.lastSwitchReason || null,
+      sendPauseRemainMs: typeof rt.sendPauseUntil === "number" ? Math.max(0, rt.sendPauseUntil - Date.now()) : 0,
+      excludedUntil: rt.excludedUntil || {},
+      excludedMeta: rt.excludedMeta || {},
+      unavailableModels: Object.keys(rt.unavailableModels || {}),
+      listCacheAgeMs: rt.listCache && typeof rt.listCache.at === "number" ? Date.now() - rt.listCache.at : null,
+      availableIds: avail,
+      liteInListCache: avail.filter(isLite),
+      nonLiteInListCache: avail.filter((id) => !isLite(id)),
+      nonTranslationLiteInListCache: nonTranslationLite
+    };
+    if (nonTranslationLite.length) {
+      res.notes.push("一覧に別モダリティ専用 Lite が残存: " + nonTranslationLite.join(",") + "（候補からは除外済み。active になったら即 429）");
+    }
+    if (rt.activeModelId && spModelSel && typeof spModelSel.isNonTranslationLiteVariant === "function" &&
+        spModelSel.isNonTranslationLiteVariant(rt.activeModelId)) {
+      res.notes.push("**active が別モダリティ専用 (" + rt.activeModelId + ")**＝字幕翻訳に不適。これが桶移動と 429 の直接原因");
+    }
+    if (res.runtime.nonLiteInListCache.length) {
+      res.notes.push("listCache に非 Lite が混入: " + res.runtime.nonLiteInListCache.join(","));
+    }
+    const noKind = Object.keys(rt.excludedMeta || {}).filter((k) => !rt.excludedMeta[k] || !rt.excludedMeta[k].kind);
+    if (noKind.length) res.notes.push("excludedMeta.kind 未設定: " + noKind.join(","));
+  } else {
+    res.runtime = null;
+    res.notes.push("sp_gemini_runtime_v1 が無い（未実行 or 消去済み）");
+  }
+  res.haltEvents = (byStage["halt-reeval"] || []).concat(byStage["debug-halt"] || []).slice(-6);
+  res.modelBlockDiag = (byStage["model-exclude-diag"] || []).slice(-6);
+  res.modelExcludeSummary = (byStage["model-exclude-summary"] || []).slice(-2);
+  res.safetyRecovery = (byStage["gemini-safety-recovery"] || [])
+    .concat(byStage["gemini-safety-cue-retry"] || [])
+    .slice(-6);
+
+  const cacheKeys = Object.keys(all).filter((k) => k.indexOf("sp_cache_r") === 0);
+  /** 判定は全件集合で行う（sample 打ち切りだと「受理したのに未保存」が水増しされる） */
+  const cachedCueIdAll = new Set();
+  /** cueId -> それを含む桶の model 一覧。モデル切替（rebind）で訳が別桶へ逃げる疑いを確定させる */
+  const cueIdBuckets = new Map();
+  /**
+   * 「ep + cueId」単位の集計。桶キーは episode path を含むので、cueId はエピソードごとに別物。
+   * 旧実装は cueId だけで集計していたため、**別エピソードの同一番号を重複保存と数えていた**（誤検知）。
+   */
+  const epCueBuckets = new Map();
+  /**
+   * 「path|cueId -> groupKey(rev|engine|style|ctx) -> model 集合」。
+   * ここから先は groupKey をまたぐ重複（＝rev / style / engine / ctx の違いによる別桶）と
+   * 同一 groupKey 内のモデル違い（＝rebind で本当に同じ訳を別桶へ写した分）を分ける。
+   * 実測 2026-11-28: 同じ path+model+ctx1 で entries の違う桶が 2 つ出たが、
+   * それは rev か style の違いであり「再翻訳の重複」ではなかった。
+   */
+  const groupsByPathCue = new Map();
+  /** 同一桶（fullKey）内で同一 cueId が持つ lineKey 集合。旧キー残存（prevLines マージ）の検出 */
+  const keysByFullCue = new Map();
+  /** cueId -> 保存キー部品（桶モデルごと）。表示側キーと突き合わせてズレる field を特定する */
+  const partsByCue = new Map();
+  res.caches = cacheKeys.map((k) => {
+    const p = all[k] || {};
+    const lines = p.lines && typeof p.lines === "object" ? p.lines : {};
+    const model = p.__model || "(model無し)";
+    const shape = parseCacheKeyShape(k);
+    const epPath = shape ? shape.path : "(path解析不能)";
+    const rev = shape && shape.rev != null ? shape.rev : (p.__revision != null ? p.__revision : null);
+    const engine = shape ? shape.engine : (p.__engine || null);
+    const style = shape ? shape.style : null;
+    const ctx = shape ? shape.ctx : null;
+    /**
+     * 桶の選定は**キー文字列**で行われる。payload の __model は保存時のセッション値で、
+     * 兄弟桶フォールバック／rebind carry-over でキーと食い違うことがある。
+     * 「同一 path+model+ctx で桶が 2 つ」の実測異常はこれが疑わしいため両方出す。
+     */
+    const keyModel = shape ? shape.model : null;
+    const modelMismatch = !!(shape && p.__model && keyModel !== p.__model);
+    const groupKey = [rev, epPath, engine, style, ctx].join("\x1f");
+    const groupModel = keyModel || model;
+    const cueIds = [];
+    for (const key of Object.keys(lines)) {
+      // FIELD_SEP = \x1e。contract 形式 cue|id|start|end|sp|ms と
+      // lookup 形式 cue|id|sp|... の両方で parts[1] が cueId
+      const parts = String(key).split("\x1e");
+      if (parts[0] === "cue" && parts[1]) {
+        cueIds.push(parts[1]);
+        if (!partsByCue.has(parts[1])) partsByCue.set(parts[1], []);
+        const arr = partsByCue.get(parts[1]);
+        if (arr.length < 4) arr.push({ model, parts, key: k });
+        const epKey = epPath + "\x1e" + parts[1];
+        if (!epCueBuckets.has(epKey)) epCueBuckets.set(epKey, []);
+        const eb = epCueBuckets.get(epKey);
+        if (!eb.includes(groupModel)) eb.push(groupModel);
+
+        const pcKey = epPath + "\x1e" + parts[1];
+        if (!groupsByPathCue.has(pcKey)) groupsByPathCue.set(pcKey, new Map());
+        const gm = groupsByPathCue.get(pcKey);
+        if (!gm.has(groupKey)) gm.set(groupKey, new Set());
+        gm.get(groupKey).add(groupModel);
+
+        const fkKey = k + "\x1e" + parts[1];
+        if (!keysByFullCue.has(fkKey)) keysByFullCue.set(fkKey, new Map());
+        const rowVal = lines[key];
+        keysByFullCue.get(fkKey).set(
+          key,
+          rowVal && typeof rowVal === "object" ? String(rowVal.trans || "") : String(rowVal || "")
+        );
+      }
+    }
+    for (const id of cueIds) {
+      cachedCueIdAll.add(id);
+      if (!cueIdBuckets.has(id)) cueIdBuckets.set(id, []);
+      const arr = cueIdBuckets.get(id);
+      if (!arr.includes(groupModel)) arr.push(groupModel);
+    }
+    /** この桶内で同一 cueId に複数 lineKey が付いている件数（旧キー残存） */
+    const perCueKeys = new Map();
+    for (const id of cueIds) perCueKeys.set(id, (perCueKeys.get(id) || 0) + 1);
+    let multiKey = 0;
+    let maxKey = 0;
+    for (const n of perCueKeys.values()) {
+      if (n > 1) multiKey++;
+      if (n > maxKey) maxKey = n;
+    }
+    return {
+      key: k,
+      rev: rev,
+      engine: engine,
+      model: model,
+      /** キー側モデル（＝実際に選定に使う）と payload __model が食い違ったら true */
+      keyModel: keyModel,
+      modelMismatch: modelMismatch,
+      path: epPath,
+      ctx: ctx,
+      style: style,
+      format: p.__format || null,
+      entries: Object.keys(lines).length,
+      cueIdCount: cueIds.length,
+      /** cueIdCount と entries の差（同一 cueId の複数キー）*/
+      multiKeyCues: multiKey,
+      maxKeysPerCue: maxKey,
+      bytes: (() => {
+        try {
+          return JSON.stringify(p).length;
+        } catch (e) {
+          return 0;
+        }
+      })(),
+      cueIdSample: cueIds.slice(0, CUE_SAMPLE)
+    };
+  });
+  res.cacheTotalEntries = res.caches.reduce((n, c) => n + c.entries, 0);
+  res.cacheTotalCueIds = cachedCueIdAll.size;
+  /**
+   * キー側モデルと payload.__model の不一致。一致しているべきで、ずれていると
+   * 「同じ条件なのに桶が 2 つ」に見えるうえ、live 桶の特定（バケット選択）も誤る。
+   */
+  res.modelMismatchBuckets = res.caches.filter((c) => c.modelMismatch).map((c) => ({
+    path: c.path,
+    ctx: c.ctx,
+    rev: c.rev,
+    style: c.style,
+    keyModel: c.keyModel,
+    payloadModel: c.model,
+    entries: c.entries
+  }));
+  if (res.modelMismatchBuckets.length) {
+    res.notes.push(
+      "**桶キーのモデルと payload.__model の不一致 " + res.modelMismatchBuckets.length + " 個**（" +
+      res.modelMismatchBuckets.slice(0, 3).map((m) =>
+        (m.path.split("/").pop() || m.path) + " key=" + m.keyModel + " payload=" + m.payloadModel).join(" / ") +
+      "）＝carry-over 保存時のメタデータ書き換え。live 桶の判定と重複集計のズレ要因"
+    );
+  }
+
+  /**
+   * エピソード単位の桶まとめ。実重複（同一エピソードで同一 cueId が複数桶）と、
+   * 見かけ上の衝突（別エピソードの同一 cueId）を分ける。
+   */
+  const byPath = new Map();
+  for (const c of res.caches) {
+    if (!byPath.has(c.path)) byPath.set(c.path, []);
+    byPath.get(c.path).push(c);
+  }
+  /**
+   * 重複の分類。
+   *  - modelDupe : 同じ (rev, path, engine, style, ctx) で複数 model → **rebind による実重複（整理対象）**
+   *  - dimDupe   : model は 1 つだが rev / style / engine / ctx が違う → **設定履歴（整理対象外）**
+   */
+  const epDupes = new Map();
+  let dupeAcrossRevisions = 0;
+  let dupeAcrossStyles = 0;
+  let dupeAcrossEngines = 0;
+  let dupeAcrossCtx = 0;
+  let dupeOnlyByDims = 0;
+  for (const [pcKey, gm] of groupsByPathCue.entries()) {
+    const path = pcKey.slice(0, pcKey.indexOf("\x1e"));
+    const revs = new Set();
+    const engines = new Set();
+    const styles = new Set();
+    const ctxs = new Set();
+    let modelDupe = false;
+    let bucketCount = 0;
+    for (const [gk, models] of gm.entries()) {
+      const seg = gk.split("\x1f");
+      revs.add(seg[0]);
+      engines.add(seg[2]);
+      styles.add(seg[3]);
+      ctxs.add(seg[4]);
+      bucketCount += models.size;
+      if (models.size > 1) modelDupe = true;
+    }
+    if (revs.size > 1) dupeAcrossRevisions++;
+    if (styles.size > 1) dupeAcrossStyles++;
+    if (engines.size > 1) dupeAcrossEngines++;
+    if (ctxs.size > 1) dupeAcrossCtx++;
+    if (modelDupe) {
+      epDupes.set(path, (epDupes.get(path) || 0) + 1);
+    } else if (bucketCount > 1) {
+      dupeOnlyByDims++;
+    }
+  }
+
+  /**
+   * 同一桶内で同一 cueId に複数 lineKey（prevLines マージで旧キーが残存し続ける）。
+   * ここでは**どの field が違うのか**を型分けする。cueId・start・end が同一なのに
+   * key が複数あるなら、差は ctxfp（文脈指紋）であり、訳文は同一の可能性が高い。
+   * （keyHeads を slice(0,5) だけ見ると、6 番目以降の差は視えないので型分けが必要）
+   */
+  let multiKeyCues = 0;
+  let maxKeysPerCue = 0;
+  const multiKeySamples = [];
+  const mkProfile = {
+    ctxfpOnly: 0,
+    ctxfpPresenceMismatch: 0,
+    ctxfpValueOnly: 0,
+    gcProtectedAliasKeys: 0,
+    timeDrift: 0,
+    speakerDrift: 0,
+    mixed: 0,
+    identicalKey: 0,
+    unknown: 0,
+    lenMismatch: 0,
+    transSame: 0,
+    transDiffers: 0
+  };
+  /** 安全に捨てられる見込みの旧キー数（ctxfp 違いかつ訳文が同一のグループから1個残り分を引く） */
+  let gcDroppableKeys = 0;
+  for (const [fkKey, keyMap] of keysByFullCue.entries()) {
+    if (keyMap.size < 2) continue;
+    multiKeyCues++;
+    if (keyMap.size > maxKeysPerCue) maxKeysPerCue = keyMap.size;
+    const lineKeys = Array.from(keyMap.keys());
+    const cls = classifyLineKeyVariants(lineKeys, (k) => keyMap.get(k) || "");
+    const PROFILE_KEY = {
+      ctxfp_only: "ctxfpOnly",
+      time_drift: "timeDrift",
+      speaker_drift: "speakerDrift",
+      mixed: "mixed",
+      identical_key: "identicalKey",
+      unknown: "unknown"
+    };
+    const pk = PROFILE_KEY[cls.type] || "unknown";
+    mkProfile[pk] += 1;
+    if (cls.type === "ctxfp_only") {
+      if (cls.fpPresenceMismatch) {
+        mkProfile.ctxfpPresenceMismatch += 1;
+        // ベースキー別名（Fix 4a）を含む群。安易に消すと救済が死ぬので保護数を数える
+        mkProfile.gcProtectedAliasKeys += Math.min(1, lineKeys.length);
+      } else if (cls.fpValueDiffers) {
+        mkProfile.ctxfpValueOnly += 1;
+      }
+    }
+    // 保持下限は「ベースキー 1 + ctxfpキー 1」。訳文が同一な群だけが削除候補
+    if (cls.type === "ctxfp_only" && cls.transSame) {
+      const keep = cls.keepAtLeast || 1;
+      gcDroppableKeys += Math.max(0, lineKeys.length - keep);
+    }
+    if (cls.lenMismatch) mkProfile.lenMismatch += 1;
+    if (cls.transSame) mkProfile.transSame += 1;
+    else mkProfile.transDiffers += 1;
+    if (multiKeySamples.length < 6) {
+      const sep = fkKey.indexOf("\x1e");
+      multiKeySamples.push({
+        bucketKey: String(fkKey.slice(0, sep)).slice(0, 120),
+        cueId: fkKey.slice(sep + 1),
+        keys: keyMap.size,
+        variantType: cls.type,
+        diffIdx: cls.diffIdx,
+        lenMismatch: cls.lenMismatch,
+        fpPresenceMismatch: cls.fpPresenceMismatch,
+        keepAtLeast: cls.keepAtLeast,
+        transSame: cls.transSame,
+        transCount: cls.transCount,
+        /** 先頭 field だけでなく全 parts を出す（どこが違うかを目視できる） */
+        keyParts: lineKeys.slice(0, 3).map((s) => s.split("\x1e"))
+      });
+    }
+  }
+  res.cueIdMultiKeySameBucket = multiKeyCues;
+  res.maxKeysPerCue = maxKeysPerCue;
+  res.multiKeySamples = multiKeySamples;
+  res.multiKeyDiffProfile = mkProfile;
+  res.multiKeyGcDroppableKeys = gcDroppableKeys;
+  if (multiKeyCues > 0) {
+    const NON_TYPE = ["lenMismatch", "transSame", "transDiffers", "ctxfpPresenceMismatch", "ctxfpValueOnly", "gcProtectedAliasKeys"];
+    const dom = Object.keys(mkProfile)
+      .filter((k) => !NON_TYPE.includes(k))
+      .sort((a, b) => mkProfile[b] - mkProfile[a])[0];
+    res.notes.push(
+      "lineKey 多重保存 " + multiKeyCues + " cue（最大 " + maxKeysPerCue + " key）／差の種類: " +
+        dom + "=" + mkProfile[dom] +
+        "（ctxfp: 有無違い=" + mkProfile.ctxfpPresenceMismatch + "※ベースキー別名は Fix 4a の救済なので削除禁止 / 値だけ違い=" + mkProfile.ctxfpValueOnly + "）、" +
+        "訳文同一 " + mkProfile.transSame + " / 訳文相違 " + mkProfile.transDiffers +
+        "。訳文同一＋ctxfp 違いだけの群から " + gcDroppableKeys + " キーが削除候補（ベース1+ctxfp1は必ず保持。未実施）"
+    );
+  }
+  res.dupeAcrossRevisions = dupeAcrossRevisions;
+  res.dupeAcrossStyles = dupeAcrossStyles;
+  res.dupeAcrossEngines = dupeAcrossEngines;
+  res.dupeAcrossCtx = dupeAcrossCtx;
+  res.dupeOnlyByDims = dupeOnlyByDims;
+  res.cacheEpisodes = Array.from(byPath.entries())
+    .map(([path, rows]) => ({
+      path,
+      buckets: rows.map((r) => ({
+        model: r.model,
+        engine: r.engine,
+        ctx: r.ctx,
+        style: r.style,
+        entries: r.entries,
+        bytes: r.bytes
+      })),
+      bucketCount: rows.length,
+      bytes: rows.reduce((n, r) => n + r.bytes, 0),
+      dupedCues: epDupes.get(path) || 0
+    }))
+    .sort((a, b) => b.dupedCues - a.dupedCues || b.bytes - a.bytes);
+  /** rebind による実重複（同一 groupKey で複数 model）＝spgtPruneStaleBuckets の対象 */
+  res.cueIdInMultiBuckets = Array.from(epDupes.values()).reduce((n, v) => n + v, 0);
+  /** ep+cueId 単位（rev/style/engine/ctx を問わない）。旧 cueIdInMultiBuckets はこれを使っていた */
+  res.cueIdInMultiBucketsByPath = Array.from(epCueBuckets.values()).filter((v) => v.length > 1).length;
+  /** cueId 単位のカウント（旧来） */
+  res.cueIdInMultiBucketsNaive = Array.from(cueIdBuckets.values()).filter((v) => v.length > 1).length;
+  res.crossEpisodeCueIdCollisions = Math.max(
+    0,
+    res.cueIdInMultiBucketsNaive - res.cueIdInMultiBucketsByPath
+  );
+  res.cacheTotalBytes = res.caches.reduce((n, c) => n + c.bytes, 0);
+
+  /**
+   * 実際に読んでいる桶（セッションの cache token）がストレージに実在するか。
+   * トークンは gemini_active_model（無ければ既定 Lite）で決まる一方、
+   * 503 で全候補が除外されると active=null → 既定 Lite のトークンになる。
+   * その名前の桶が存在しないと、保存済みの訳は 1 件も参照できない（＝原文のまま）。
+   * ※ cache-load の cacheKey は clipDiag(80字) でモデル部に届かないため使わない。
+   */
+  const tokEntries = byStage["cache-token"] || [];
+  const lastTok = tokEntries.length ? tokEntries[tokEntries.length - 1] : null;
+  let liveToken = lastTok && lastTok.cacheToken ? String(lastTok.cacheToken) : null;
+  let tokenSource = liveToken ? "cache-token" : null;
+  if (!liveToken) {
+    // cache-token が出ていない環境では、送信実測のモデルを代替指標にする
+    // （requestModel は gemini_active_model と同一値。推定であることを tokenSource で示す）
+    const sendEntries = byStage["batch-send"] || [];
+    for (let i = sendEntries.length - 1; i >= 0; i--) {
+      const m = sendEntries[i] && sendEntries[i].model;
+      if (typeof m === "string" && m) {
+        liveToken = m;
+        tokenSource = "batch-send(推定)";
+        break;
+      }
+    }
+  }
+  const liveBucketRow = liveToken ? res.caches.find((c) => c.model === liveToken) : null;
+  res.liveBucket = {
+    cacheToken: liveToken,
+    tokenSource,
+    sessionCacheModel: lastTok && lastTok.sessionCacheModel ? lastTok.sessionCacheModel : null,
+    activeModelId: lastTok && lastTok.activeModelId != null ? lastTok.activeModelId : null,
+    rebind: !!(lastTok && lastTok.rebind === true),
+    skipRebindReason: lastTok && lastTok.skipRebindReason ? lastTok.skipRebindReason : null,
+    bucketExists: !!liveBucketRow,
+    bucketEntries: liveBucketRow ? liveBucketRow.entries : 0,
+    tokenSamples: tokEntries.slice(-3).map((e) => e.cacheToken || null)
+  };
+  if (liveToken && !liveBucketRow) {
+    res.notes.push(
+      "**live 桶 \"" + liveToken + "\" がストレージに存在しない**＝保存済み " + cachedCueIdAll.size +
+        " 件を 1 件も読めない（モデル切替/halt でトークンだけ変わった状態）。rebind 時のメモリ保持では救えない"
+    );
+  } else if (!liveToken) {
+    res.notes.push("cache-token / batch-send のいずれからも live 桶を特定できませんでした（content.js が古い可能性）");
+  }
+  if (tokenSource === "batch-send(推定)") {
+    res.notes.push("cache-token ログが無く、batch-send のモデル(" + liveToken + ")から live 桶を推定しました");
+  }
+  res.cacheLoads = (byStage["cache-load"] || []).slice(-4).map((e) => ({
+    ts: new Date(e.ts).toISOString(),
+    loadedCount: e.loadedCount,
+    cueMapSizeAfter: e.cueMapSizeAfter,
+    holdSizeAfter: e.holdSizeAfter,
+    loadFollowedRebind: e.loadFollowedRebind,
+    loadDurationMs: e.loadDurationMs,
+    /** 3a: 兄弟桶フォールバックが発火したかどうか */
+    fallbackFrom: e.fallbackFrom || null,
+    fallbackModel: e.fallbackModel || null
+  }));
+  const fb = res.cacheLoads.filter((e) => e.fallbackFrom);
+  if (fb.length) {
+    res.notes.push("兄弟桶フォールバック発火 " + fb.length + " 件（from " + (fb[fb.length - 1].fallbackModel || "?") + "）＝桶モデルがずれていたが訳は復活している");
+  }
+  /**
+   * キャッシュ保存失敗（quota 含む）。旧実装は console.warn のみで capture にも出ず、
+   * 「受理したのに保存されていない」層の原因を確定できなかった。
+   */
+  const saveFails = byStage["cache-save-fail"] || [];
+  res.cacheSaveFailures = saveFails.slice(-5);
+  if (saveFails.length) {
+    const lastFail = saveFails[saveFails.length - 1];
+    res.notes.push(
+      "**cache 保存失敗 " + saveFails.length + " 件**（直近 " +
+        (lastFail.quotaExceeded ? "QUOTA（storage.local 満杯）" : (lastFail.name || lastFail.message || "?")) +
+        " / lines=" + lastFail.lines + " bytes=" + lastFail.bytes +
+        "）＝訳はメモリにのみ残りリロードで消える。spgtPruneStaleBuckets()（dry-run 既定）で整理候補"
+    );
+  }
+  res.cacheBuckets = res.caches.map((c) => ({
+    model: c.model,
+    keyModel: c.keyModel,
+    modelMismatch: c.modelMismatch,
+    path: c.path,
+    rev: c.rev,
+    engine: c.engine,
+    style: c.style,
+    ctx: c.ctx,
+    entries: c.entries,
+    cueIdCount: c.cueIdCount,
+    multiKeyCues: c.multiKeyCues,
+    maxKeysPerCue: c.maxKeysPerCue,
+    bytes: c.bytes
+  }));
+  const cachedCueIds = cachedCueIdAll;
+
+  /**
+   * 律速の切り分け。「窓が足りない」のか「1件が遅い／同時数1」なのかを数値で決める。
+   * ※ sp_diag_logs_v1 は 500 件 FIFO なので、ここで出す件数は総数ではなく観測窓内。
+   */
+  const sends = byStage["batch-send"] || [];
+  const lats = (byStage["batch-latency"] || []).filter((e) => typeof e.elapsedMs === "number");
+  const spanMs = logs.length > 1 ? logs[logs.length - 1].ts - logs[0].ts : 0;
+  const spanMin = spanMs > 0 ? spanMs / 60000 : 0;
+  const latArr = lats.map((e) => e.elapsedMs).sort((a, b) => a - b);
+  /**
+   * 全ログ窓（span）で割ると、開いていただけ待った時間で薄まって送信レートが
+   * 実態より低く出ます（実測: span=1595s で sends/min=0.1 だが受理 72 cue は
+   * 20 行上限では作れない＝活動が時間帯に固まっている）。
+   * そこで batch-send / batch-accept の出現区間だけで割った値も併記します。
+   */
+  const actTs = sends.concat(byStage["batch-accept"] || [], byStage["batch-partial-accept"] || [])
+    .map((e) => (typeof e.ts === "number" ? e.ts : null))
+    .filter((n) => n != null);
+  const activeSpanSec = actTs.length > 1 ? (Math.max.apply(null, actTs) - Math.min.apply(null, actTs)) / 1000 : 0;
+  const activeMin = activeSpanSec > 0 ? activeSpanSec / 60 : 0;
+  res.throughput = {
+    logSpanSec: Math.round(spanMs / 1000),
+    sendEvents: sends.length,
+    acceptEvents: (byStage["batch-accept"] || []).length,
+    partialEvents: (byStage["batch-partial-accept"] || []).length,
+    acceptedCueCountInWindow: acceptedCueIds.size,
+    acceptedCuesPerMin: spanMin > 0 ? Math.round((acceptedCueIds.size / spanMin) * 10) / 10 : null,
+    sendsPerMin: spanMin > 0 ? Math.round((sends.length / spanMin) * 10) / 10 : null,
+    activeSpanSec: Math.round(activeSpanSec),
+    sendsPerActiveMin: activeMin > 0 ? Math.round((sends.length / activeMin) * 10) / 10 : null,
+    acceptedCuesPerActiveMin:
+      activeMin > 0 ? Math.round((acceptedCueIds.size / activeMin) * 10) / 10 : null,
+    maxCueCountPerSend: sends.reduce((m, e) => Math.max(m, typeof e.cueCount === "number" ? e.cueCount : 0), 0),
+    latencyMs: latArr.length
+      ? {
+          n: latArr.length,
+          p50: latArr[Math.floor(latArr.length / 2)],
+          max: latArr[latArr.length - 1],
+          timeoutHits: lats.filter((e) => e.timeoutMs && e.elapsedMs >= e.timeoutMs).length
+        }
+      : null,
+    lastSends: sends.slice(-6).map((e) => ({
+      cueCount: e.cueCount,
+      coalescedJobs: e.coalescedJobs,
+      queueUrgent: e.queueUrgent,
+      queueFuture: e.queueFuture,
+      activeBatches: e.activeBatches,
+      minuteSendsUsed: e.minuteSendsUsed,
+      minuteCap: e.minuteCap,
+      sendPauseRemainMs: e.sendPauseRemainMs,
+      model: e.model
+    }))
+  };
+  if (sends.length) {
+    // 1 送信あたり行数。小さいまま分辺り上限に当たっているなら、律速は「送信組立て」側
+    // （urgent の小バッチ分裂）。実測 2026-11-28: cueCount 1〜4 / queueUrgent 12 / minuteSendsUsed 4。
+    const cueCounts = sends.map((e) => e.cueCount).filter((n) => typeof n === "number");
+    res.throughput.meanCueCountPerSend = cueCounts.length
+      ? Math.round((cueCounts.reduce((a, b) => a + b, 0) / cueCounts.length) * 10) / 10
+      : null;
+    const capBind = sends.some(
+      (e) => typeof e.minuteSendsUsed === "number" && typeof e.minuteCap === "number" && e.minuteSendsUsed >= e.minuteCap
+    );
+    const backlog = sends.some((e) => (e.queueFuture || 0) > 0 || (e.queueUrgent || 0) > 0);
+    const allEmpty = sends.every((e) => (e.queueFuture || 0) === 0 && (e.queueUrgent || 0) === 0);
+    if (capBind && backlog && res.throughput.meanCueCountPerSend != null && res.throughput.meanCueCountPerSend < 6) {
+      res.notes.push(
+        "律速候補: 送信組立て（1送信あたり平均 " + res.throughput.meanCueCountPerSend +
+        " 行で minuteCap 到達）→ 行数の合流（collectNextBatchItems）が効く"
+      );
+    }
+    if (capBind) res.notes.push("律速候補: 分辺り送信上限（minuteSendsUsed が minuteCap に到達）→ 間隔・同時数が効く");
+    if (backlog) res.notes.push("律速候補: キューに残積＝同時数(既定1)か1件あたりレイテンシが律速。窓の拡幅では解消しない");
+    if (allEmpty) res.notes.push("キュー残積ゼロ＝窓内に未訳候補が積まれていない（トラック未読込 or 訳済み）→ 窓・バッチ拡幅は無効");
+    if (res.throughput.latencyMs) {
+      // timeoutMs は batch-latency 側の値を使う（lastSends に含めていないためここで取る）。
+      // 以前は lastSends[0].timeoutMs が undefined → 0 と比較して常に警告が出ていた（誤検知）。
+      const timeoutRef = lats.reduce((m, e) => Math.max(m, typeof e.timeoutMs === "number" ? e.timeoutMs : 0), 0);
+      if (timeoutRef > 0 && res.throughput.latencyMs.p50 >= timeoutRef * 0.8) {
+        res.notes.push("1件あたりのレイテンシ(" + res.throughput.latencyMs.p50 + "ms)がタイムアウト設定(" + timeoutRef + "ms)に近い → バッチ行数を増やすと逆効果");
+      }
+    }
+  } else if (acceptedCueIds.size > 0) {
+    res.notes.push(
+      "batch-send が 0 件なのに受理 cue が " + acceptedCueIds.size + " 件＝**タブの content.js が古い**（ページ側も再読込が必要。送信レイテンシとキュー残積が測れていません）"
+    );
+  } else {
+    res.notes.push("batch-send ログが無い＝送信が発生していません（無音）");
+  }
+  if (sends.length && res.throughput.maxCueCountPerSend > 0 &&
+      acceptedCueIds.size > sends.length * res.throughput.maxCueCountPerSend) {
+    res.notes.push(
+      "行数計算が不整合: 受理 " + acceptedCueIds.size + " cue > 送信 " + sends.length +
+      " 件 × 最大 " + res.throughput.maxCueCountPerSend +
+      " 行/cue。batch-send が FIFO で追い出されている（sendsPerMin は過小評価）か、遅延到着（late batch）で受理している"
+    );
+  }
+  /**
+   * 「遅い」を数値で確定させる。render は shownCueIds + translatedFlags を
+   * 1.2 秒間隔で出すので、cue 単位で「初めて映った時刻」と
+   * 「訳が付き始めた時刻」の差 = 体感遅延になる。
+   * 最後まで付かない cue は遅延ではなく欠落として別扱いする。
+   */
+  const cueTrace = {};
+  let delayMetric = "translatedFlags";
+  for (const e of byStage.render || []) {
+    const ids = Array.isArray(e.shownCueIds) ? e.shownCueIds : [];
+    const flags = Array.isArray(e.translatedFlags) ? e.translatedFlags : [];
+    const outs = Array.isArray(e.resolveOutcomes) ? e.resolveOutcomes : null;
+    if (outs) delayMetric = "resolveOutcomes";
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      if (!id) continue;
+      const row = cueTrace[id] || (cueTrace[id] = { firstSeen: e.ts, firstTranslated: null, samples: 0, untranslated: 0, lastKeyParts: null });
+      row.samples++;
+      /**
+       * 「訳が解決できたか」が正しい信号。
+       * translatedFlags は isDisplayTranslatedViaHold（表示ホールド用）で、
+       * キャッシュ訳があっても false になり得る → 旧実装は stuck を過大計上していた。
+       */
+      const hit = outs ? outs[i] === "hit" : flags[i] === true;
+      const kp = Array.isArray(e.keyParts) ? e.keyParts[i] : null;
+      if (kp) row.lastKeyParts = kp;
+      if (hit) {
+        if (row.firstTranslated == null) row.firstTranslated = e.ts;
+      } else {
+        row.untranslated++;
+      }
+    }
+  }
+  const lags = Object.keys(cueTrace)
+    .filter((k) => cueTrace[k].firstTranslated != null)
+    .map((k) => cueTrace[k].firstTranslated - cueTrace[k].firstSeen)
+    .sort((a, b) => a - b);
+  const stuck = Object.keys(cueTrace)
+    .filter((k) => cueTrace[k].firstTranslated == null && cueTrace[k].untranslated >= 3)
+    .map((k) => ({ cueId: k, untranslatedSamples: cueTrace[k].untranslated, firstSeen: new Date(cueTrace[k].firstSeen).toISOString() }));
+  res.delay = {
+    metric: delayMetric,
+    renderSamples: (byStage.render || []).length,
+    trackedCues: Object.keys(cueTrace).length,
+    resolvedWithLag: lags.length,
+    lagMs: lags.length
+      ? { p50: lags[Math.floor(lags.length / 2)], max: lags[lags.length - 1], mean: Math.round(lags.reduce((a, b) => a + b, 0) / lags.length) }
+      : null,
+    stuckCues: stuck.slice(0, 20),
+    stuckCount: stuck.length
+  };
+  if (stuck.length) {
+    res.notes.push("訳が最後まで付かない cue が " + stuck.length + " 件＝遅延ではなく欠落。triage の層を見る");
+  }
+  if (lags.length && res.delay.lagMs.p50 > 4000) {
+    res.notes.push("訳が付くまでの中央値 " + res.delay.lagMs.p50 + "ms は 1 サブタイトル表示時間より長い → 遅延が体感される");
+  }
+  if (!lags.length && !stuck.length) {
+    res.notes.push("render で訳なしの観測なし＝この採取自体は正常（遅延も欠落も見ていない）");
+  }
+
+  const targetSet = new Set();
+  if (res.untranslated && Array.isArray(res.untranslated.items)) {
+    for (const r of res.untranslated.items) if (r && r.cueId) targetSet.add(r.cueId);
+  }
+  let renderEmptyActive = 0;
+  for (const e of byStage["render-empty"] || []) {
+    for (const c of e.activeCues || []) {
+      if (c && c.cueId && c.stored === false) {
+        targetSet.add(c.cueId);
+        renderEmptyActive++;
+      }
+    }
+  }
+  for (const id of partialMissing) targetSet.add(id);
+  // render で最後まで訳が付かなかった cue も対象に含める
+  // （untranslated-report が無い環境でも欠落 cue を確定できるようにするため）
+  for (const s of stuck) targetSet.add(s.cueId);
+  res.triageTargetSources = {
+    untranslatedReport: res.untranslated && res.untranslated.items ? res.untranslated.items.length : 0,
+    renderEmptyActive,
+    partialMissing: partialMissing.size,
+    renderStuck: stuck.length
+  };
+  const targets = Array.from(targetSet);
+  if (!targets.length) {
+    res.notes.push(
+      "欠落 cue を特定できません（report 空・activeCues の stored=false 無し・partial なし・stuck なし）" +
+        "＝この採取では字幕は最終的に全て付いています。遅れを見るなら 1) 拡張を再読込（untranslated-report の自動送出は再読込後から）" +
+        " 2) 再生を 30 秒以上続けてから capture、の順で再取得してください"
+    );
+  }
+  /**
+   * 「活きている桶」の基準モデル。
+   * active が halt で null になっても、セッションが読むのは cacheToken（既定 Lite 等）なので
+   * cache-token を優先する。active だけを見ると orphan が 0 に化ける（実測で起きた）。
+   */
+  const bucketModelRef =
+    res.liveBucket && res.liveBucket.cacheToken
+      ? res.liveBucket.cacheToken
+      : res.runtime && res.runtime.activeModelId
+        ? res.runtime.activeModelId
+        : null;
+  if (!bucketModelRef) {
+    res.notes.push("live 桶を特定できません（active も cache-token も無し）＝orphan 判定は不能");
+  }
+  const activeModelNow = bucketModelRef;
+  res.triage = targets.slice(0, 80).map((cueId) => {
+    const inCache = cachedCueIds.has(cueId);
+    const accepted = acceptedCueIds.has(cueId);
+    const failed = failedCueIds.has(cueId) || partialMissing.has(cueId);
+    const models = cueIdBuckets.get(cueId) || [];
+    let layer;
+    if (inCache) layer = "D_保存済みで未描画";
+    else if (accepted) layer = "C_受理したが未保存";
+    else if (failed) layer = "B_送信したが失敗";
+    else layer = "A_送信履歴なし";
+    return {
+      cueId,
+      inCache,
+      accepted,
+      failed,
+      layer,
+      /** その訳が実際に保存されている桶のモデル（rebind 喪失の確定用） */
+      cachedInModels: models,
+      inActiveBucket: activeModelNow ? models.includes(activeModelNow) : null
+    };
+  });
+  /**
+   * D 層のうち、active モデルの桶に無いもの＝「訳はあるが今のセッションからは見えない」。
+   * キャッシュ桶キーはモデル名を含むため、モデル切替＝rebind で以前の下訳が無関係扱いになる。
+   */
+  res.bucketOrphans = res.triage
+    .filter((r) => r.layer === "D_保存済みで未描画" && r.inActiveBucket === false)
+    .map((r) => ({ cueId: r.cueId, cachedInModels: r.cachedInModels }));
+  if (res.bucketOrphans.length) {
+    res.notes.push(
+      "D層のうち " + res.bucketOrphans.length + " 件が active(" + activeModelNow + ") の桶に其它在" +
+        "＝モデル切替(rebind)で下訳が別桶へ逃げて描画不能被疑い。窓・バッチ・同時数では直らない"
+    );
+  }
+  /**
+   * A案（保存時 prune）の実績。旧 ctxfp 世代が実際に減っているか／減っていないかを区別する。
+   * removed が 0 なのに multiKeyCues が大きいままなら、書き込み側がまだ動いていない（＝拡張未再読込）。
+   */
+  const fpPrunes = byStage["cache-fp-prune"] || [];
+  res.cacheFpPrune = {
+    events: fpPrunes.length,
+    removed: fpPrunes.reduce((n, e) => n + (e.removed || 0), 0),
+    sameTrans: fpPrunes.reduce((n, e) => n + (e.removedSameTrans || 0), 0),
+    overCapCues: fpPrunes.reduce((n, e) => n + (e.overCapCues || 0), 0),
+    keptAlias: fpPrunes.reduce((n, e) => n + (e.keptAlias || 0), 0),
+    last: fpPrunes.slice(-2)
+  };
+  if (fpPrunes.length) {
+    res.notes.push(
+      "A案 prune 発火 " + fpPrunes.length + " 回（同じ訳の旧 ctxfp 世代 " + res.cacheFpPrune.removed +
+        " 行を削除 / ベース別名保持 " + res.cacheFpPrune.keptAlias +
+        " / 上限超過だが訳違いで保持 " + res.cacheFpPrune.overCapCues +
+        "）＝保存側で蓄積が止まっている"
+    );
+  } else if (res.cueIdMultiKeySameBucket > 0) {
+    res.notes.push(
+      "cache-fp-prune ログ 0 件かつ多重 lineKey " + res.cueIdMultiKeySameBucket +
+        " → まだ保存側が動いていない（拡張の再読込前）か、prune 条件に合っていない"
+    );
+  }
+  if (res.cueIdInMultiBuckets > 0) {
+    const top = res.cacheEpisodes.filter((e) => e.dupedCues > 0).slice(0, 3);
+    res.notes.push(
+      "実重複(rebind) " + res.cueIdInMultiBuckets + " 件＝同一 (rev,path,engine,style,ctx) で複数 model に同じ訳" +
+        "。整理対象。上位: " + top.map((e) => e.path + "=" + e.dupedCues).join(" / ")
+    );
+  }
+  /** 設定履歴による重複は整理しない。件数の内訳を出して誤解を防ぐ */
+  if (res.dupeOnlyByDims > 0 || res.dupeAcrossRevisions > 0 || res.dupeAcrossStyles > 0 || res.dupeAcrossCtx > 0) {
+    res.notes.push(
+      "設定差の重複 " + res.dupeOnlyByDims + " 件（rev 違い " + res.dupeAcrossRevisions +
+        " / style 違い " + res.dupeAcrossStyles + " / engine 違い " + res.dupeAcrossEngines +
+        " / ctx 違い " + res.dupeAcrossCtx + "）＝整理対象外。過去の設定で別桶になっただけ"
+    );
+  }
+  if (res.crossEpisodeCueIdCollisions > 0) {
+    res.notes.push(
+      "別エピソード同一 cueId の見かけ衝突 " + res.crossEpisodeCueIdCollisions +
+        " 件（旧 multiBucketCues に混入していた。整理対象ではない）"
+    );
+  }
+  /**
+   * 同一桶内で同一 cueId に複数 lineKey が残る状態。
+   * 保存が `{...prevLines, ...merged.lines}` のマージなので**古いキーが消えない**。
+   * cues.xml の時刻が再生ごとにずれる（live stream 系）と同一 cueId に新旧キーが積まれ、
+   * 表示側が作ったキーが古い方と一致しないと hit しない（＝D 層に化ける）。
+   */
+  if (res.cueIdMultiKeySameBucket > 0) {
+    const s = res.multiKeySamples[0];
+    res.notes.push(
+      "**同一桶内で cueId 1 つに複数 lineKey " + res.cueIdMultiKeySameBucket + " 件**（最大 " +
+      res.maxKeysPerCue + " キー／例 cueId=" + (s ? s.cueId : "?") + " keys=" + (s ? s.keys : "?") +
+      "）＝prevLines マージで旧キーが残存。KEYDIFF の savedSideSample.parts と表示側 parts を比べてどちらが生きているか確定"
+    );
+  }
+  /** storage.local は unlimitedStorage 無しの構成（=10 MiB 上限）。使用量過半なら保存失敗リスク */
+  if (typeof res.storageBytesInUse === "number" && res.storageBytesInUse > 0.7 * STORAGE_LOCAL_QUOTA_BYTES) {
+    res.notes.push(
+      "storage.local 使用 " + Math.round(res.storageBytesInUse / 1024 / 1024 * 10) / 10 + " MiB／上限 10 MiB" +
+        " → 保存が失敗しても翻訳がメモリにしか無い（リロードで消える）。バナー文言は未変更のまま要確認"
+    );
+  } else if (res.cacheTotalBytes > 0) {
+    res.notes.push(
+      "桶合計 " + res.cacheBuckets.length + " 個 / 推定 " + Math.round(res.cacheTotalBytes / 1024) + " KiB / 実使用 " +
+        (typeof res.storageBytesInUse === "number" ? Math.round(res.storageBytesInUse / 1024) + " KiB" : "?")
+    );
+  }
+  /**
+   * 「訳がキャッシュにあるのに hit しない」の直接原因を特定する。
+   * 表示側が作った検索キーと、保存されているキーを field 単位で突き合わせる。
+   * ズレが start/end なら時刻の丸め差、ctxfp なら文脈指紋の差、
+   * 長さ差ならキー構成そのものの違い（＝契約の食い違い）を意味する。
+   */
+  const stuckIdSet = new Set(stuck.map((s) => s.cueId));
+  res.keyDiff = res.triage
+    .filter((r) => r.inCache && stuckIdSet.has(r.cueId))
+    .slice(0, 6)
+    .map((r) => {
+      const disp = cueTrace[r.cueId] ? cueTrace[r.cueId].lastKeyParts : null;
+      const stored = partsByCue.get(r.cueId) || [];
+      const dispStr = disp ? disp.join("\x1e") : null;
+      /**
+       * 保存側は同一 cueId で複数 variantを持ち得る（ctx / style / 時刻の違い）。
+       * 最も差の少ない variant と比べ、完全一致が1つでもあるなら
+       * 「キーの形が違う」のではなく「桶の選び間違い」になる。
+       */
+      let best = null;
+      for (const v of stored) {
+        const diffs = [];
+        const sStr = v.parts.join("\x1e");
+        if (disp) {
+          const n = Math.max(disp.length, v.parts.length);
+          for (let i = 0; i < n; i++) {
+            const a = i < disp.length ? disp[i] : null;
+            const b = i < v.parts.length ? v.parts[i] : null;
+            if (a !== b) diffs.push({ i, disp: a, stored: b });
+          }
+        }
+        const cand = { model: v.model, bucketKey: v.key, parts: v.parts, diffs, exact: dispStr === sStr };
+        if (!best || cand.diffs.length < best.diffs.length) best = cand;
+      }
+      const s0 = best ? best.parts : null;
+      const diffs = best ? best.diffs : [];
+      /**
+       * 閾値判断の根拠: prior 窓の重複率と順序矛盾。
+       * 現行の窓ズレ規則（prefix / suffix）では救えない
+       * 「1 件落ちて 1 件入る」スライディング窓を実測で確認したため、数値を出す。
+       */
+      let priorOverlap = null;
+      let priorOrderConflict = null;
+      try {
+        const parseFp = (arr) => {
+          const idx = arr ? arr.indexOf("ctxfp") : -1;
+          if (idx < 0 || idx + 1 >= arr.length) return null;
+          const v = String(arr[idx + 1]);
+          const seg = v.split(":");
+          if (seg.length < 3 || !/^ctxp\d+$/.test(seg[0])) return null;
+          const rows = seg.slice(2).join(":").split("|").filter(Boolean);
+          const prior = [];
+          const following = [];
+          for (const row of rows) {
+            const cut = row.lastIndexOf(":");
+            const id = cut >= 0 ? row.slice(0, cut) : row;
+            const role = cut >= 0 ? row.slice(cut + 1) : "";
+            if (role === "following") following.push(id);
+            else prior.push(id);
+          }
+          return { plan: seg[0], target: seg[1], prior, following };
+        };
+        const pa = parseFp(s0);
+        const pb = parseFp(disp);
+        if (pa && pb && pa.target === pb.target && pa.plan === pb.plan) {
+          const denom = Math.max(pa.prior.length, pb.prior.length);
+          const common = pa.prior.filter((x) => pb.prior.includes(x));
+          priorOverlap = denom === 0 ? 1 : Math.round((common.length / denom) * 100) / 100;
+          const ca = pa.prior.filter((x) => pb.prior.includes(x));
+          const cb = pb.prior.filter((x) => pa.prior.includes(x));
+          priorOrderConflict = ca.join(",") !== cb.join(",");
+        }
+      } catch (_e) {
+        /* 診断用の数値化。失敗しても判定は止めない */
+      }
+      return {
+        cueId: r.cueId,
+        displayKey: disp ? disp.join("|") : null,
+        storedKey: s0 ? s0.join("|") : null,
+        storedModel: best ? best.model : null,
+        /** 表示側キーと完全一致する保存キーが有るか（有るなら桶選択側の問題） */
+        matchesAnyStored: stored.some((v) => dispStr === v.parts.join("\x1e")),
+        storedVariantCount: stored.length,
+        priorOverlap,
+        priorOrderConflict,
+        diffIdx: diffs.slice(0, 4),
+        diffCount: diffs.length
+      };
+    });
+  /**
+   * ズレが「文脈指紋（idx 6=ctxfp / 7=値）」だけで起きているかを数える。
+   * 指紋は track.cues のライブ窓取りなので、前後 cue の増減・統合で動く。
+   * 動くと同じ行でも key が別物になり、保存済み訳が永久に引けなくなる。
+   */
+  res.keyDiffSummary = {
+    checked: res.keyDiff.length,
+    exactMatch: res.keyDiff.filter((d) => d.matchesAnyStored).length,
+    ctxfpOnly: res.keyDiff.filter(
+      (d) => d.diffCount > 0 && d.diffIdx.length > 0 && d.diffIdx.every((x) => x.i >= 6)
+    ).length,
+    baseFieldDiff: res.keyDiff.filter(
+      (d) => d.diffCount > 0 && d.diffIdx.some((x) => x.i < 6)
+    ).length,
+    /** 窓ズレだが prefix/suffix 関係にない（現行規則では救えない）件数 */
+    shiftNotTruncation: res.keyDiff.filter(
+      (d) =>
+        d.diffCount > 0 &&
+        !d.matchesAnyStored &&
+        typeof d.priorOverlap === "number" &&
+        d.priorOverlap > 0 &&
+        d.priorOverlap < 1 &&
+        d.priorOrderConflict === false
+    ).length,
+    priorOverlaps: res.keyDiff.map((d) => d.priorOverlap).filter((x) => typeof x === "number")
+  };
+  if (res.keyDiffSummary.shiftNotTruncation) {
+    res.notes.push(
+      "窓がスライドして中身が入り替わった型 " + res.keyDiffSummary.shiftNotTruncation + " 件" +
+        "（prior 重複率 " + JSON.stringify(res.keyDiffSummary.priorOverlaps) + "）＝現行の prefix/suffix 規則では救えない"
+    );
+  }
+  if (res.keyDiffSummary.ctxfpOnly) {
+    res.notes.push(
+      "文脈指紋(ctxfp)のズレだけ " + res.keyDiffSummary.ctxfpOnly +
+        " 件＝cue 窓の移動で同じ行が引けない（キー設計上の欠陥。桶・rebind・送信とは無関係）"
+    );
+  }
+  if (res.keyDiffSummary.baseFieldDiff) {
+    res.notes.push("cueId/start/end/speaker 等の基本フィールド差 " + res.keyDiffSummary.baseFieldDiff + " 件");
+  }
+
+  const mismatched = res.keyDiff.filter((d) => d.displayKey && d.storedKey && d.diffCount > 0);
+  const exactFound = res.keyDiff.filter((d) => d.matchesAnyStored);
+  if (exactFound.length && exactFound.length === res.keyDiff.length) {
+    res.notes.push(
+      "表示側キーと完全一致する保存キーが " + exactFound.length + " 件見つかる＝キー構成は正しい。" +
+        "それでも miss するなら読んでいる桶（style / ctx / path）が違う。バケット選択側の問題"
+    );
+  } else if (mismatched.length) {
+    res.notes.push(
+      "検索キー不一致 " + mismatched.length + " 件（フィールド差 " + mismatched[0].diffCount + " 個/例）" +
+        "＝訳は保存済みだが表示側のキーが合わないため hit しない。窓・バッチ・rebind では直らない"
+    );
+  } else if (res.keyDiff.length && !res.keyDiff.some((d) => d.displayKey)) {
+    res.notes.push("render に keyParts が無い＝content.js が古い（ページ再読込が必要）。キー比較はまだできません");
+  }
+
+  res.triageSummary = res.triage.reduce((m, r) => ((m[r.layer] = (m[r.layer] || 0) + 1), m), {});
+  res.notes.push("inCache 判定はキャッシュ全件の cueId 集合で実施（cueIdSample は表示用のため判定に不使用）。cacheTotalCueIds が総数");
+
+  try {
+    await chrome.storage.local.set({ sp_diag_capture_v1: { at: res.capturedAt, payload: res } });
+    res.notes.push("sp_diag_capture_v1 にも保存済み");
+  } catch (e) {
+    res.notes.push("capture 保存失敗: " + e.message);
+  }
+  /**
+   * 貼り付け用の要約。ダンプ全体を貼らずとも、この 1 行で律速が確定できる形にする。
+   */
+  res.headline =
+    "span=" + (res.throughput ? res.throughput.logSpanSec : 0) + "s" +
+    " sends/min=" + (res.throughput ? res.throughput.sendsPerMin : "-") +
+    " activeSends/min=" + (res.throughput ? res.throughput.sendsPerActiveMin : "-") +
+    " accepted/min=" + (res.throughput ? res.throughput.acceptedCuesPerMin : "-") +
+    " acceptedActive/min=" + (res.throughput ? res.throughput.acceptedCuesPerActiveMin : "-") +
+    " lagP50=" + (res.delay && res.delay.lagMs ? res.delay.lagMs.p50 + "ms" : "-") +
+    " stuck=" + (res.delay ? res.delay.stuckCount : 0) +
+    " triage=" + JSON.stringify(res.triageSummary) +
+    " halted=" + (res.runtime ? res.runtime.halted : "?") +
+    " models=" + JSON.stringify((res.runtime && res.runtime.liteInListCache) || []);
+
+  /**
+   * 1 回の paste で全部出るようにする要約テキスト。
+   * （`a() → b` のような矢印記法は JS ではない為、コンソールでは SyntaxError になる。
+   *   従来この記法で案内して失敗を生んだので、自動出力にまとめる。）
+   */
+  res.reportText = [
+    "HEADLINE  " + res.headline,
+    "NOTES     " + (res.notes.length ? res.notes.join(" | ") : "(なし)"),
+    "DELAY     " + JSON.stringify({
+      metric: res.delay ? res.delay.metric : null,
+      lagMs: res.delay ? res.delay.lagMs : null,
+      stuck: res.delay ? res.delay.stuckCount : 0,
+      stuckSample: res.delay ? res.delay.stuckCues.slice(0, 5) : []
+    }),
+    "SENDS     " + JSON.stringify({
+      rpcMs: res.throughput ? res.throughput.latencyMs : null,
+      last: res.throughput ? res.throughput.lastSends : []
+    }),
+    "RUNTIME   " + JSON.stringify({
+      active: res.runtime ? res.runtime.activeModelId : null,
+      halted: res.runtime ? res.runtime.halted : null,
+      pauseRemainMs: res.runtime ? res.runtime.sendPauseRemainMs : null,
+      excluded: res.runtime ? Object.keys(res.runtime.excludedUntil || {}) : [],
+      unavailable: res.runtime ? res.runtime.unavailableModels : [],
+      cacheTotalCueIds: res.cacheTotalCueIds
+    }),
+    "BUCKETS   " + JSON.stringify({
+      buckets: res.cacheBuckets,
+      bucketCount: res.cacheBuckets.length,
+      multiBucketCues: res.cueIdInMultiBuckets,
+      multiBucketByPath: res.cueIdInMultiBucketsByPath,
+      naiveCueIdDupe: res.cueIdInMultiBucketsNaive,
+      crossEpisodeCollisions: res.crossEpisodeCueIdCollisions,
+      dupeOnlyByDims: res.dupeOnlyByDims,
+      dupeAcrossRevisions: res.dupeAcrossRevisions,
+      dupeAcrossStyles: res.dupeAcrossStyles,
+      dupeAcrossEngines: res.dupeAcrossEngines,
+      dupeAcrossCtx: res.dupeAcrossCtx,
+      multiKeyCues: res.cueIdMultiKeySameBucket,
+      maxKeysPerCue: res.maxKeysPerCue,
+      multiKeyDiffProfile: res.multiKeyDiffProfile,
+      gcDroppableKeys: res.multiKeyGcDroppableKeys,
+      multiKeySamples: (res.multiKeySamples || []).slice(0, 3),
+      modelMismatchBuckets: (res.modelMismatchBuckets || []).length,
+      modelMismatchSamples: (res.modelMismatchBuckets || []).slice(0, 3),
+      cacheTotalBytes: res.cacheTotalBytes,
+      episodes: (res.cacheEpisodes || []).slice(0, 6),
+      orphans: res.bucketOrphans.slice(0, 5),
+      orphanCount: res.bucketOrphans.length,
+      active: activeModelNow,
+      live: res.liveBucket
+    }),
+    "STORAGE   " + JSON.stringify({
+      bytesInUse: res.storageBytesInUse == null ? null : res.storageBytesInUse,
+      quotaBytes: res.storageQuotaBytes,
+      usedPct: res.storageBytesInUse ? Math.round((res.storageBytesInUse / res.storageQuotaBytes) * 1000) / 10 : null
+    }),
+    "LOAD      " + JSON.stringify(res.cacheLoads),
+    "REBIND    " + JSON.stringify((res.cacheRebind || []).slice(-4).map((e) => ({
+      reason: e.reason,
+      prev: e.prevModel,
+      next: e.nextModel,
+      cueMapSizeBefore: e.cueMapSizeBefore,
+      evacuatedToHold: e.evacuatedToHold,
+      holdSizeBefore: e.holdSizeBefore,
+      holdSizeAfterEvac: e.holdSizeAfterEvac,
+      holdCleared: e.holdCleared
+    }))),
+    "KEYDIFF   " + JSON.stringify({ summary: res.keyDiffSummary, sample: res.keyDiff.slice(0, 2) }),
+    "TRIAGE    " + JSON.stringify(res.triage.slice(0, 10))
+  ].join("\n");
+
+  try {
+    self.__spgtCapture = res;
+    console.table(res.triage.length ? res.triage : [{ note: "欠落 cue 未特定" }]);
+    console.log(res.reportText);
+    console.log("SPGT: 全文が要れば copy(self.__spgtCapture.reportText)");
+  } catch (_e) {
+    // Node テスト環境用（console / self が無い場合でも戻り値は有効）
+  }
+  return res;
+}
+
+function bgActivateGeminiModel(modelId, reason) {
+  if (!spModelSel || !modelId) return;
+  const prev = geminiRuntime.activeModelId;
+  const prevReason = geminiRuntime.lastSwitchReason;
+  spModelSel.activateModel(geminiRuntime, modelId, reason);
+  if (prev !== modelId) {
+    void logModelSwitchDiag(prev, modelId, reason);
+  }
+  if (prev !== modelId || prevReason !== geminiRuntime.lastSwitchReason) {
+    traceRuntimeReasonUpdate("activate_model", {
+      prevModelId: prev || null,
+      nextModelId: modelId,
+      reason: reason || null,
+      prevSwitchReason: prevReason || null
+    });
+  }
+}
 
 function getSpGeminiSelector() {
   if (typeof SpGeminiModelSelector !== "undefined") return SpGeminiModelSelector;
@@ -55,8 +1694,21 @@ function getSpSendPace() {
 
 const spSendPace = getSpSendPace();
 
+/**
+ * 全タブ共通の Gemini 送信間隔 state（background の実HTTP送信直前に使う）。
+ * content 側のタブ別制限とは別に、background 内のチャンク分割・再試行・
+ * モデル切替・複数タブからの同時要求をまとめて制限する。
+ */
+const geminiSendIntervalState = { lastSendAt: 0, sendTimestamps: [] };
+
 /** 503 等 server_error の一時除外時間（ms）。過負荷は短時間で回復し得るため 60〜120 秒に収める */
 const SERVER_ERROR_EXCLUDE_MS = 90 * 1000;
+/**
+ * cooling 待機の上限（ms）。除外の最早解除時刻が5分以上先でも旧 300000 で起きていたため、
+ * daily_quota の 15分フォールバック（:2105）では解除前に再送＝空振りになっていた。
+ * 待避・復帰予約は既存の pause 経路（content.js PACING_AWAIT_MAX_MS / scheduleGeminiPaceResume）が担う。
+ */
+const EXCLUDE_WAIT_MAX_MS = 20 * 60 * 1000;
 
 async function waitForGeminiSendPause(job) {
   if (!spSendPace) return;
@@ -81,7 +1733,7 @@ function getGeminiStandardModelId() {
   if (typeof SpGeminiStandardModel !== "undefined" && SpGeminiStandardModel.getDefaultCandidateId) {
     return SpGeminiStandardModel.getDefaultCandidateId();
   }
-  return "gemini-flash-latest";
+  return "gemini-3.5-flash-lite";
 }
 
 function resolveBatchModelName(request) {
@@ -93,8 +1745,36 @@ function resolveBatchModelName(request) {
   return (request && request.modelName) || "";
 }
 
+/**
+ * 一時除外中の候補を列挙する（読み取り専用・解除操作はしない）。
+ * selector 側に summarizeActiveTransientExclusions が無いため、従来この戻り値は常に空だった。
+ * cooling の理由切り分けに使う（rate_limit_short≈60秒 / server_error=90秒 / 不明な除外は最長15分）。
+ */
+function summarizeTransientExclusionsForDiag() {
+  const out = [];
+  if (!spModelSel || !geminiRuntime || !geminiRuntime.excludedUntil) return out;
+  const now = Date.now();
+  const eligible = spModelSel.getEligibleIdsFromRuntime(geminiRuntime);
+  for (const id of eligible) {
+    if (spModelSel.isModelPermanentlyUnavailable(geminiRuntime, id)) continue;
+    const until = geminiRuntime.excludedUntil.get(id);
+    if (typeof until !== "number" || until <= now) continue;
+    out.push({
+      modelId: id,
+      untilIso: new Date(until).toISOString(),
+      remainMs: until - now,
+      switchReason: geminiRuntime.lastSwitchReason || null
+    });
+  }
+  return out;
+}
+
 function getGeminiModelStatusSnapshot() {
   const active = getGeminiStandardModelId();
+  const transientBlocks =
+    spModelSel && typeof spModelSel.summarizeActiveTransientExclusions === "function"
+      ? spModelSel.summarizeActiveTransientExclusions(geminiRuntime, Date.now())
+      : summarizeTransientExclusionsForDiag();
   return {
     activeModelId: active,
     lastSwitchReason: geminiRuntime.lastSwitchReason || null,
@@ -102,20 +1782,118 @@ function getGeminiModelStatusSnapshot() {
     geminiHalt: geminiRuntime.geminiHalt || null,
     sendPauseUntil: geminiRuntime.sendPauseUntil || 0,
     unavailableModels: geminiRuntime.unavailableModels || {},
+    transientExclusions: transientBlocks,
     eligibleIds: spModelSel ? spModelSel.getEligibleIdsFromRuntime(geminiRuntime) : [],
     candidates: spModelSel ? spModelSel.candidateIdsInOrder() : [],
-    verified: spModelSel ? spModelSel.VERIFIED_GEMINI_CANDIDATES : []
+    verified: spModelSel ? spModelSel.VERIFIED_GEMINI_CANDIDATES : [],
+    liteUserPriorityOrder: geminiRuntime.liteUserPriorityOrder || null,
+    liteUserQualitySkipIds: geminiRuntime.liteUserQualitySkipIds || null
   };
 }
 
+/**
+ * halt detail をそのままユーザーに出さないための日本語文言表。
+ * 旧実装は detail 指定時も「許可リストと一覧の共通候補がありません（停止します）」に
+ * 化けていたが、実際は全候補の一時除外で自動再開するケースが大半だった（実測 2026-11-28）。
+ */
+const NO_ELIGIBLE_MODEL_MESSAGES = {
+  all_candidates_blocked:
+    "利用可能な Lite モデルが全て一時除外中のため待機します（冷却解除後に自動で再開します）。",
+  all_allowlisted_blocked:
+    "許可リスト内の Lite モデルが全て一時除外中のため待機します（冷却解除後に自動で再開します）。",
+  allowlist_empty_intersection:
+    "許可リストと一覧に共通の Lite モデルがありません。モデル設定を確認してください（原文表示）。",
+  eligible_empty:
+    "一覧から利用可能な Lite モデルが見つかりません。少し待ってから自動で再評価します（原文表示）。"
+};
+
 function makeNoEligibleGeminiError(detail) {
+  const key = typeof detail === "string" && detail ? detail : "";
+  const known = NO_ELIGIBLE_MODEL_MESSAGES[key] || null;
   const err = new Error(
-    detail || "許可リストと一覧の共通候補がありません。字幕翻訳を停止します（原文表示）。"
+    known || key || "許可リストと一覧の共通候補がありません。字幕翻訳を停止します（原文表示）。"
   );
   err.geminiErrorKind = "no_eligible_model";
+  err.haltDetail = key || null;
   err.isRetryable = false;
   err.failureStage = "model_gate";
   return err;
+}
+
+/** 全候補が一時除外（excludedUntil）のみのときの例外。halt は掛けない。 */
+function makeModelsCoolingError(retryAfterMs) {
+  const sec = Math.max(1, Math.round(retryAfterMs / 1000));
+  const err = new Error(`利用可能なモデルが一時除外中です（約${sec}秒後に再試行）`);
+  err.geminiErrorKind = "models_cooling";
+  err.isRetryable = false;
+  err.retryAfterMs = retryAfterMs;
+  err.failureStage = "model_gate";
+  return err;
+}
+
+/**
+ * 全候補が「一時除外のみ（永久扱いなし）」か判定する。
+ *
+ * @returns {{ cooling: boolean, retryAfterMs: number|null }}
+ *
+ * 2026-11-28 改訂: 旧実装は永久除外（unavailableModels）が 1 件あるだけで cooling=false に
+ * したため、503 で全 Lite が一時除外中であっても、一部が過去に永久マークされているだけで
+ * 「停止します（原文表示）」になり、解除予定まで待つことが出来なかった。
+ * 今は「今すぐ使える候補が無い」＋「将来の解除予定が 1 つ以上ある」なら cooling=true とする。
+ */
+function evaluateModelsCooling(nowMs) {
+  if (!spModelSel) return { cooling: false, retryAfterMs: null };
+  const now = typeof nowMs === "number" ? nowMs : Date.now();
+  const eligible = spModelSel.getEligibleIdsFromRuntime(geminiRuntime);
+  if (!eligible.length) return { cooling: false, retryAfterMs: null };
+  let earliest = null;
+  let usableNow = false;
+  for (const id of eligible) {
+    if (spModelSel.isModelPermanentlyUnavailable(geminiRuntime, id)) {
+      // 永久除外の候補は待っても戻らないので数えない（他を継続）
+      continue;
+    }
+    if (!spModelSel.isModelExcluded(geminiRuntime, id, now)) {
+      // 除外されていない候補があるなら cooling ではない
+      usableNow = true;
+      break;
+    }
+    const until = geminiRuntime.excludedUntil.get(id);
+    if (typeof until === "number" && (earliest == null || until < earliest)) {
+      earliest = until;
+    }
+  }
+  if (usableNow) return { cooling: false, retryAfterMs: null };
+  if (earliest == null) return { cooling: false, retryAfterMs: null };
+  const raw = earliest - now;
+  const clamped = Math.min(EXCLUDE_WAIT_MAX_MS, Math.max(5000, raw));
+  return { cooling: true, retryAfterMs: clamped };
+}
+
+/**
+ * 同一 RPC 内で全利用可能 Lite が一時除外のみになったとき、server_error の代わりに models_cooling を返す。
+ */
+function shouldThrowModelsCoolingAfterAdaptiveExhaustion(lastError, sharedQuotaSeen) {
+  if (sharedQuotaSeen || !lastError || !spModelSel) return false;
+  if (lastError.failureStage === "gemini_keyed_parse" || lastError.parseReason) return false;
+  if (
+    lastError.failureStage === "gemini_content_blocked" ||
+    lastError.geminiErrorKind === "content_blocked"
+  ) {
+    return false;
+  }
+  if (lastError.stopAllCandidates) return false;
+  const kind = lastError.geminiErrorKind;
+  if (kind !== "server_error" && kind !== "rate_limit_short") return false;
+  const now = Date.now();
+  const eligible = spModelSel.getEligibleIdsFromRuntime(geminiRuntime);
+  if (!eligible.length) return false;
+  for (const id of eligible) {
+    if (spModelSel.isModelPermanentlyUnavailable(geminiRuntime, id)) return false;
+    if (!spModelSel.isModelExcluded(geminiRuntime, id, now)) return false;
+  }
+  const cooling = evaluateModelsCooling(now);
+  return cooling.cooling === true;
 }
 
 async function reconcileGeminiRuntimeForApiKey(apiKey) {
@@ -134,6 +1912,7 @@ async function reconcileGeminiRuntimeForApiKey(apiKey) {
 
 async function prepareGeminiTranslationGate(apiKey, snapshotModel) {
   if (!spModelSel) return { ok: true, modelId: getGeminiStandardModelId() };
+  await syncLiteUserPrefsFromStorage();
   await reconcileGeminiRuntimeForApiKey(apiKey);
   spModelSel.sanitizeRuntimeModels(geminiRuntime);
   if (
@@ -141,25 +1920,27 @@ async function prepareGeminiTranslationGate(apiKey, snapshotModel) {
     (spModelSel.isGeminiHaltRecoverableByListRefetch(geminiRuntime) ||
       spModelSel.isGeminiHaltRecoverableByReevaluation(geminiRuntime))
   ) {
-    if (spModelSel.isGeminiHaltRecoverableByListRefetch(geminiRuntime)) {
-      await ensureGeminiActiveFromList(apiKey, { forceListRefetch: true });
-    } else if (
+    // 既存の一覧キャッシュで再評価を先に試す（一覧APIの強制再取得は最小限に）
+    const hasCachedList =
       geminiRuntime.listCache &&
       Array.isArray(geminiRuntime.listCache.availableIds) &&
-      geminiRuntime.listCache.availableIds.length > 0
-    ) {
+      geminiRuntime.listCache.availableIds.length > 0;
+    if (hasCachedList) {
       spModelSel.reevaluateHaltAndPick(
         geminiRuntime,
         geminiRuntime.listCache.availableIds,
         Date.now()
       );
       await persistGeminiRuntime();
-    } else {
+    }
+    if (spModelSel.isGeminiHalted(geminiRuntime)) {
+      // キャッシュで解除できなければ一覧を再取得（強制）
       await ensureGeminiActiveFromList(apiKey, { forceListRefetch: true });
     }
   } else if (
     spModelSel.isGeminiHalted(geminiRuntime) &&
-    !spModelSel.isGeminiHaltRecoverableByListRefetch(geminiRuntime)
+    !spModelSel.isGeminiHaltRecoverableByListRefetch(geminiRuntime) &&
+    !spModelSel.isGeminiHaltRecoverableByReevaluation(geminiRuntime)
   ) {
     throw makeNoEligibleGeminiError(
       geminiRuntime.geminiHalt && geminiRuntime.geminiHalt.detail
@@ -170,11 +1951,23 @@ async function prepareGeminiTranslationGate(apiKey, snapshotModel) {
   await ensureGeminiActiveFromList(apiKey);
   const modelId = spModelSel.getActiveModelId(geminiRuntime);
   if (!modelId) {
+    // 全候補が一時除外のみ（永久扱いなし）なら halt を掛けず models_cooling を返す
+    const cooling = evaluateModelsCooling(Date.now());
+    if (cooling.cooling) {
+      // ensureGeminiActiveFromList 内の再評価で halt が立っている場合があるため解除する
+      if (spModelSel.isGeminiHalted(geminiRuntime)) {
+        spModelSel.clearGeminiHalt(geminiRuntime);
+        await persistGeminiRuntime();
+      }
+      throw makeModelsCoolingError(cooling.retryAfterMs);
+    }
     spModelSel.setGeminiHalt(geminiRuntime, "no_eligible_model", "eligible_empty");
     await persistGeminiRuntime();
-    throw makeNoEligibleGeminiError();
+    throw makeNoEligibleGeminiError("eligible_empty");
   }
-  if (snapshotModel && !spModelSel.isAllowlistedModelId(snapshotModel)) {
+  if (snapshotModel && !spModelSel.isLiteCandidateId(snapshotModel)) {
+    // スナップショットが非 Lite（旧版的な既定値残存）のときだけ整形する。
+    // 静的 allowlist 基準だと、一覧由来の新 Lite を含む正常系で毎回 sanitize される。
     spModelSel.sanitizeRuntimeModels(geminiRuntime);
   }
   return { ok: true, modelId };
@@ -206,8 +1999,20 @@ async function hydrateGeminiRuntimeFromStorage() {
       geminiRuntime = spModelSel.createGeminiModelRuntime(row);
       spModelSel.sanitizeRuntimeModels(geminiRuntime);
     }
+    await syncLiteUserPrefsFromStorage();
   } catch (_e) {
     // keep in-memory defaults
+  }
+}
+
+async function syncLiteUserPrefsFromStorage() {
+  if (!spModelSel || typeof chrome === "undefined" || !chrome.storage || !chrome.storage.local) return;
+  try {
+    const key = spModelSel.LITE_USER_PREFS_STORAGE_KEY;
+    const data = await chrome.storage.local.get(key);
+    spModelSel.applyLiteUserPrefs(geminiRuntime, data && data[key]);
+  } catch (_e) {
+    // ignore
   }
 }
 
@@ -280,18 +2085,32 @@ const CONTEXT_REFERENCE_TRANSLATION_NOTE = `【参照文脈の使い方（参照
 function formatSimpleLineIdBlock(texts, lineMeta) {
   const list = Array.isArray(texts) ? texts : [];
   const meta = Array.isArray(lineMeta) ? lineMeta : [];
+  // requestId 付きオブジェクト配列を要求する（旧 string[] を誘発しない）。
+  // requestId が無い行は cueId で代替し、それも無ければ行番号を ID として明示する。
   const rows = list.map((text, index) => {
-    const id = meta[index] && meta[index].id ? meta[index].id : `line-${index}`;
-    return `${index}\tid=${id}`;
+    const m = meta[index] || {};
+    const rid = m.requestId || m.id || `line-${index}`;
+    return `${index}\trequestId=${rid}`;
   });
-  return `【字幕ID対応（出力配列はこのインデックス順・同じ件数）】
+  return `【翻訳行 requestId（出力は [{"requestId":"...","text":"..."}] の配列。文字列だけの配列は不可。requestId は入力どおり返す）】
 ${rows.join("\n")}
 `;
 }
 
+function isGeminiContentBlockedError(err) {
+  return !!(
+    err &&
+    (err.failureStage === "gemini_content_blocked" ||
+      err.geminiErrorKind === "content_blocked")
+  );
+}
+
 function classifyError(err) {
   const msg = err?.message || String(err || "");
-  let status = err?.status || 500;
+  let status = err?.status || err?.httpStatus || 500;
+  if (isGeminiContentBlockedError(err) && err.httpSucceeded === true) {
+    status = typeof err.httpStatus === "number" ? err.httpStatus : 200;
+  }
 
   const statusMatch = msg.match(/\((\d{3})\)/) || msg.match(/HTTP\s*(\d{3})/i) || msg.match(/"code":\s*(\d{3})/);
   if (statusMatch) {
@@ -323,10 +2142,17 @@ function classifyError(err) {
   if (err?.isRetryable === false) isRetryable = false;
 
   let geminiErrorKind = err?.geminiErrorKind || null;
+  // P1 差異2 修正: 分類結果を外に出す（従来は if ブロック内で捨てられ、
+  // RetryInfo / Retry-After から復元した待機長が返り値に届かなかった）
+  let httpCls = null;
   if (!geminiErrorKind && spModelSel) {
-    const cls = spModelSel.classifyGeminiHttpError(status, msg);
-    geminiErrorKind = cls.kind;
-    if (cls.kind === "daily_quota" || cls.kind === "shared_quota" || cls.stopAllCandidates) {
+    httpCls = spModelSel.enrichClassificationWithRetry(
+      spModelSel.classifyGeminiHttpError(status, msg),
+      msg,
+      null
+    );
+    geminiErrorKind = httpCls.kind;
+    if (httpCls.kind === "daily_quota" || httpCls.kind === "shared_quota" || httpCls.stopAllCandidates) {
       isRetryable = false;
     }
   }
@@ -335,6 +2161,7 @@ function classifyError(err) {
     geminiErrorKind === "free_tier_limit_zero" ||
     geminiErrorKind === "shared_quota" ||
     geminiErrorKind === "no_eligible_model" ||
+    geminiErrorKind === "content_blocked" ||
     err?.stopAllCandidates
   ) {
     isRetryable = false;
@@ -356,8 +2183,9 @@ function classifyError(err) {
     message: msg,
     geminiErrorKind,
     deeplErrorKind,
-    retryAfterMs: err?.retryAfterMs ?? null,
-    quotaRetryAt: err?.quotaRetryAt ?? null
+    // P1 差異2: err 側の明示値を優先し、無ければ selector が復元した待機長を使う
+    retryAfterMs: err?.retryAfterMs ?? (httpCls && typeof httpCls.retryAfterMs === "number" ? httpCls.retryAfterMs : null),
+    quotaRetryAt: err?.quotaRetryAt ?? (httpCls && typeof httpCls.quotaRetryAt === "number" ? httpCls.quotaRetryAt : null)
   };
 }
 
@@ -385,6 +2213,9 @@ function buildBatchErrorResponse(err) {
     responseKind: err?.responseKind || null,
     parseReason: err?.parseReason || null,
     rowIssue: err?.rowIssue || null,
+    finishReason: err?.finishReason || null,
+    promptBlockReason: err?.promptBlockReason || null,
+    blockedRequestIds: Array.isArray(err?.blockedRequestIds) ? err.blockedRequestIds : null,
     geminiModelsAttempted: Array.isArray(err?.geminiModelsAttempted) ? err.geminiModelsAttempted : null,
     geminiHttpSendCount: typeof err?.geminiHttpSendCount === "number" ? err.geminiHttpSendCount : null
   };
@@ -420,7 +2251,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       request.engine === "gemini" &&
       spModelSel &&
       spModelSel.isGeminiHalted(geminiRuntime) &&
-      !spModelSel.isGeminiHaltRecoverableByListRefetch(geminiRuntime)
+      !spModelSel.isGeminiHaltRecoverableByListRefetch(geminiRuntime) &&
+      !spModelSel.isGeminiHaltRecoverableByReevaluation(geminiRuntime)
     ) {
       sendResponse(buildBatchErrorResponse(makeNoEligibleGeminiError()));
       return false;
@@ -464,7 +2296,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
  * Gemini モデル一覧 API（探索用。generateContent は送らない）
  */
 async function fetchGeminiModelsListRaw(apiKey) {
-  if (!apiKey) throw new Error("Gemini APIキーが入力されていません。");
+  if (!apiKey) {
+    console.warn("[SouthPark-AI][model-list-diag]", {
+      stage: "no_api_key",
+      reason: "Gemini APIキーが入力されていません。"
+    });
+    throw new Error("Gemini APIキーが入力されていません。");
+  }
   const versions = ["v1beta", "v1"];
   let lastError = null;
   for (const ver of versions) {
@@ -473,6 +2311,10 @@ async function fetchGeminiModelsListRaw(apiKey) {
       let pageToken = "";
       let pageCount = 0;
       do {
+        // 診断用 URL（APIキーはマスクして出力しない）
+        const diagUrl =
+          `https://generativelanguage.googleapis.com/${ver}/models?key=***&pageSize=100` +
+          (pageToken ? `&pageToken=***` : "");
         let url =
           `https://generativelanguage.googleapis.com/${ver}/models?key=${encodeURIComponent(apiKey)}&pageSize=100`;
         if (pageToken) {
@@ -481,7 +2323,30 @@ async function fetchGeminiModelsListRaw(apiKey) {
         const res = await fetch(url);
         if (!res.ok) {
           const errJson = await res.json().catch(() => ({}));
-          throw new Error(errJson.error?.message || `HTTP ${res.status}`);
+          const errMsg = errJson.error?.message || `HTTP ${res.status}`;
+          const errStatus = errJson.error?.status || null;
+          const errCode = errJson.error?.code || null;
+          // APIキー無効・権限不足・その他を区別
+          let keyIssue = "other";
+          if (res.status === 400 || res.status === 401 || res.status === 403) {
+            const lower = String(errMsg).toLowerCase();
+            if (lower.includes("api key") || lower.includes("api_key") || errStatus === "INVALID_ARGUMENT" || errStatus === "UNAUTHENTICATED") {
+              keyIssue = "invalid_or_missing_key";
+            } else if (errStatus === "PERMISSION_DENIED" || res.status === 403) {
+              keyIssue = "permission_denied";
+            }
+          }
+          void spDiagBgLog("model-list-diag", {
+            stage: "http_error",
+            apiVersion: ver,
+            url: diagUrl,
+            httpStatus: res.status,
+            errorStatus: errStatus,
+            errorCode: errCode,
+            keyIssue,
+            message: String(errMsg).slice(0, 200)
+          });
+          throw new Error(errMsg);
         }
         const data = await res.json();
         if (data.models && Array.isArray(data.models)) {
@@ -490,6 +2355,13 @@ async function fetchGeminiModelsListRaw(apiKey) {
         }
         pageToken = typeof data.nextPageToken === "string" ? data.nextPageToken : "";
       } while (pageToken);
+      void spDiagBgLog("model-list-diag", {
+        stage: "list_fetched",
+        apiVersion: ver,
+        modelCount: models.length,
+        pageCount,
+        empty: models.length === 0
+      });
       if (models.length > 0) {
         return { apiVersion: ver, models, pageCount };
       }
@@ -497,7 +2369,46 @@ async function fetchGeminiModelsListRaw(apiKey) {
       lastError = e;
     }
   }
+  void spDiagBgLog("model-list-diag", {
+    stage: "list_fetch_failed",
+    reason: lastError?.message || "不明なエラー"
+  });
   throw new Error(`モデル一覧の取得に失敗しました: ${lastError?.message || "不明なエラー"}`);
+}
+
+/**
+ * 許可リストと一覧の照合結果を診断ログに出す（読み取り専用・APIキーは出さない）。
+ * 共通候補ゼロの理由を「一覧空」「generateContent 非対応」「ID不一致」で切り分ける。
+ */
+function logAllowlistIntersectionDiag(listed, ids) {
+  if (!spModelSel) return;
+  const allowlist = spModelSel.candidateIdsInOrder();
+  const listedIds = (listed.models || []).map((m) => String(m.name || m.id || "").replace(/^models\//, ""));
+  const listedSet = new Set(listedIds);
+  const genContentIds = (listed.models || [])
+    .filter((m) => {
+      const methods = m.supportedGenerationMethods || m.methods || [];
+      return Array.isArray(methods) && methods.includes("generateContent");
+    })
+    .map((m) => String(m.name || m.id || "").replace(/^models\//, ""));
+  const genContentSet = new Set(genContentIds);
+  const missingFromList = allowlist.filter((id) => !listedSet.has(id));
+  const noGenerateContent = allowlist.filter((id) => listedSet.has(id) && !genContentSet.has(id));
+  let reason = "ok";
+  if (listedIds.length === 0) reason = "list_empty";
+  else if (ids.length === 0 && noGenerateContent.length > 0) reason = "no_generate_content";
+  else if (ids.length === 0) reason = "allowlist_not_in_list";
+  void spDiagBgLog("model-allowlist-diag", {
+    apiVersion: listed.apiVersion,
+    listCount: listedIds.length,
+    allowlistCount: allowlist.length,
+    intersectCount: ids.length,
+    reason,
+    allowlist,
+    missingFromList,
+    noGenerateContent,
+    listSample: listedIds.slice(0, 20)
+  });
 }
 
 /**
@@ -512,7 +2423,8 @@ async function fetchAvailableGeminiModels(apiKey) {
       apiVersion: listed.apiVersion
     }));
   }
-  const ids = spModelSel.intersectAllowlistWithApiModels(listed.models);
+  const ids = spModelSel.intersectLiteWithApiModels(listed.models);
+  logAllowlistIntersectionDiag(listed, ids);
   geminiRuntime.listCache = { at: Date.now(), availableIds: ids, apiVersion: listed.apiVersion };
   await persistGeminiRuntime();
   return ids.map((id) => {
@@ -567,17 +2479,18 @@ async function ensureGeminiActiveFromList(apiKey, options) {
     const runList = async () => {
       try {
         const listed = await fetchGeminiModelsListRaw(apiKey);
-        const ids = spModelSel.intersectAllowlistWithApiModels(listed.models);
+        const ids = spModelSel.intersectLiteWithApiModels(listed.models);
+        logAllowlistIntersectionDiag(listed, ids);
         geminiRuntime.listCache = { at: Date.now(), availableIds: ids, apiVersion: listed.apiVersion };
         const picked = spModelSel.reevaluateHaltAndPick(geminiRuntime, ids, now);
         await persistGeminiRuntime();
         return picked;
       } catch (e) {
-        console.warn("[SouthPark-AI] Model list fetch failed; keeping active candidate:", e.message);
+        void spDiagBgLog("model-list-fetch-failed", { message: e.message });
       }
       const fallback = spModelSel.getActiveModelId(geminiRuntime, now);
       if (fallback) {
-        spModelSel.activateModel(geminiRuntime, fallback, "list_fallback");
+        bgActivateGeminiModel(fallback, "list_fallback");
         await persistGeminiRuntime();
       }
       return fallback;
@@ -616,7 +2529,7 @@ async function handleTestApiKey({ engine, apiKey, apiType }) {
       listFetch.apiVersion = listed.apiVersion || null;
       listFetch.pageCount = listed.pageCount || 1;
       listFetch.intersectionIds = spModelSel
-        ? spModelSel.intersectAllowlistWithApiModels(listed.models)
+        ? spModelSel.intersectLiteWithApiModels(listed.models)
         : [];
       geminiRuntime.listCache = {
         at: Date.now(),
@@ -741,6 +2654,35 @@ function createTranslationJobControl(request) {
   };
 }
 
+/**
+ * lineMeta から送信元 requestId 配列を取り出す（補完しない）。
+ * - 件数不一致・欠落・重複があれば ok:false（外部API送信前に拒否する）
+ * - 送信元 ID をそのまま往復させるため、新しい ID を生成しない
+ * @returns {{ok: boolean, ids: string[], reason?: string}}
+ */
+function collectRequestIdsForBatch(lineMeta, count) {
+  const rows = Array.isArray(lineMeta) ? lineMeta : [];
+  const total = typeof count === "number" ? count : rows.length;
+  if (rows.length !== total) {
+    return { ok: false, ids: [], reason: "count_mismatch" };
+  }
+  const ids = [];
+  const seen = new Set();
+  for (let i = 0; i < total; i++) {
+    const row = rows[i];
+    const id = row && typeof row.requestId === "string" ? row.requestId.trim() : "";
+    if (!id) {
+      return { ok: false, ids: [], reason: "missing_request_id" };
+    }
+    if (seen.has(id)) {
+      return { ok: false, ids: [], reason: "duplicate_request_id" };
+    }
+    seen.add(id);
+    ids.push(id);
+  }
+  return { ok: true, ids };
+}
+
 async function handleTranslateBatch(request) {
   const {
     engine,
@@ -766,6 +2708,14 @@ async function handleTranslateBatch(request) {
   try {
     job.assertActive();
     if (engine === "gemini") {
+      // 外部API送信前に requestId の欠落・重複・件数不一致を拒否する
+      const geminiIdCheck = collectRequestIdsForBatch(lineMeta, texts.length);
+      if (!geminiIdCheck.ok) {
+        const err = new Error(`requestId が不足しているため応答を受理できません (${geminiIdCheck.reason})`);
+        err.isRetryable = false;
+        err.failureStage = "pre_call_request_id";
+        throw err;
+      }
       const gate = await prepareGeminiTranslationGate(apiKey, requestedModel);
       if (!gate.ok) throw makeNoEligibleGeminiError();
       await waitForGeminiSendPause(job);
@@ -786,10 +2736,13 @@ async function handleTranslateBatch(request) {
       return result;
     }
     const contract = getBatchResponseContract();
-    const requestIds = (lineMeta || []).map((row) => row && row.requestId).filter(Boolean);
-    if (requestIds.length !== texts.length) {
-      throw new Error("requestId が不足しています");
+    const idCheck = collectRequestIdsForBatch(lineMeta, texts.length);
+    if (!idCheck.ok) {
+      const err = new Error(`requestId が不足しているため応答を受理できません (${idCheck.reason})`);
+      err.isRetryable = false;
+      throw err;
     }
+    const requestIds = idCheck.ids;
     const positional = await translateWithDeepL(texts, apiKey, apiType, targetLang, job);
     if (!contract) {
       throw new Error("batch response contract unavailable");
@@ -894,6 +2847,14 @@ const SPEECH_PROFILES = {
   }
 };
 
+/** 既存フィクション字幕向けの作品文脈（kotera スタイル先頭） */
+const FICTION_SUBTITLE_TRANSLATION_PREAMBLE = `これは既存フィクション作品の字幕翻訳です。
+原文に含まれる皮肉、ユーモア、罵倒、侮辱、下品さ、攻撃性、
+キャラクターの口調は、日本語でも可能な限り保持してください。
+内容を検閲、緩和、削除、道徳化、説明加筆しないでください。
+ただし、原文に存在しない差別表現、性的表現、暴力表現を
+新たに追加してはいけません。`;
+
 const KOTERA_PURPOSE = `A. 翻訳の目的
 日本版に近い人物の口調を保ちつつ、原文の意味を正確に伝える自然で読みやすい日本語字幕にする。
 短い会話・よいテンポ。冗談・罵倒・怒り・くだけた強さは落とさない（小寺陽子節の意訳感を参考にするが、公式台本の全文再現を保証しない）。
@@ -937,7 +2898,8 @@ We should go on a cruise or something. → クルーズにでも行こうよ（�
 So you're all right? → それじゃ、大丈夫なの？／もう大丈夫？（避：おい、大丈夫なの？ 等、原文にない呼びかけ）`;
 
 const KOTERA_OUTPUT_NOTE = `E. 出力契約（kotera）
-行ごとの口調指定の添字と翻訳結果の配列インデックスを一致させる。訳文を別の cue へ移さない。
+出力は requestId 付きオブジェクト配列のみ（[{"requestId":"...","text":"..."}]）。文字列だけの配列は不可。
+行ごとの口調指定の id と出力の requestId を対応させる。訳文を別の cue へ移さない。
 結合・削除・並べ替えは行わない。文脈説明欄を訳文に混ぜない。
 ${MULTI_UTTERANCE_TRANSLATION_RULE}`;
 
@@ -1105,7 +3067,7 @@ function formatSpeechDirectiveBlock(texts, lineMeta) {
     const speaker = line.speaker || "不明";
     return `${line.index}\tid=${line.id}\tspeaker=${speaker}\tpriority=${line.priority}\tfirstPerson=${firstPerson}\ttendency=${line.tendency}\t${note}`;
   }).join("\n");
-  return `【行ごとの口調指定（添字は翻訳結果の配列と一致。訳文にこの欄を残さない）】
+  return `【行ごとの口調指定（id は出力の requestId と対応。訳文にこの欄を残さない）】
 speaker=不明 / priority=neutral の行は、上記話者不明ルールをキャラクター辞書より優先する。
 引用や他人の発言の再現は、話者の一人称で行全体を置換しない。
 ${body}
@@ -1148,11 +3110,13 @@ function buildTranslationPrompt(systemPrompt, chunkTexts, lineMeta, includeProfi
   }
   const directive = includeProfiles ? formatSpeechDirectiveBlock(texts, lineMeta) : "";
   const meta = Array.isArray(lineMeta) ? lineMeta : [];
-  const hasRequestIds = meta.length > 0 && meta.every((row) => row && row.requestId);
   let idBlock = "";
   if (includeRequestIds) {
-    if (hasRequestIds && contract && contract.formatRequestIdBlock) {
-      idBlock = contract.formatRequestIdBlock(texts, lineMeta);
+    // 送信元 requestId をそのままプロンプトに出す（補完しない）。
+    // 欠落・重複がある場合は解析側で拒否されるため、ここでは補完しない。
+    const idCheck = collectRequestIdsForBatch(meta, texts.length);
+    if (contract && contract.formatRequestIdBlock && idCheck.ok) {
+      idBlock = contract.formatRequestIdBlock(texts, meta);
     } else {
       idBlock = formatSimpleLineIdBlock(texts, lineMeta);
     }
@@ -1166,10 +3130,207 @@ ${JSON.stringify(texts, null, 2)}
 `;
 }
 
+function buildCueRetryDiagFromResponseSafety(responseSafety) {
+  const safety =
+    responseSafety && typeof responseSafety === "object" ? responseSafety : null;
+  const ratings = safety && safety.safetyRatings ? safety.safetyRatings : null;
+  return {
+    outcome: "success",
+    finishReason: safety && safety.finishReason ? safety.finishReason : null,
+    failureStage: null,
+    geminiErrorKind: null,
+    safetyRatings: ratings,
+    harassmentHate: pickHarassmentHateFromRatings(ratings),
+    promptBlockReason: safety && safety.promptBlockReason ? safety.promptBlockReason : null
+  };
+}
+
+function buildCueRetryDiagFromError(err) {
+  if (!err || typeof err !== "object") {
+    return {
+      outcome: "failed",
+      finishReason: null,
+      failureStage: null,
+      geminiErrorKind: null,
+      safetyRatings: null,
+      harassmentHate: pickHarassmentHateFromRatings(null),
+      promptBlockReason: null
+    };
+  }
+  const ratings = err.safetyRatings || null;
+  return {
+    outcome: "failed",
+    finishReason: typeof err.finishReason === "string" ? err.finishReason : null,
+    failureStage: typeof err.failureStage === "string" ? err.failureStage : null,
+    geminiErrorKind: typeof err.geminiErrorKind === "string" ? err.geminiErrorKind : null,
+    safetyRatings: ratings,
+    harassmentHate: pickHarassmentHateFromRatings(ratings),
+    promptBlockReason:
+      typeof err.promptBlockReason === "string" ? err.promptBlockReason : null
+  };
+}
+
+/**
+ * SAFETY ブロック後: バッチを cue 単位で再送し、必要時のみ最小マスキング（送信原文のみ）。
+ */
+async function recoverGeminiChunkAfterContentBlock(blockErr, chunk, callOpts) {
+  const texts = Array.isArray(chunk.texts) ? chunk.texts : [];
+  const meta = Array.isArray(chunk.meta) ? chunk.meta : [];
+  const ctxArr = Array.isArray(chunk.ctx) ? chunk.ctx : null;
+  if (!texts.length) throw blockErr;
+
+  const {
+    apiKey,
+    systemPrompt,
+    includeProfiles,
+    includeRequestIds,
+    jobCtl,
+    modelName,
+    pinEval
+  } = callOpts;
+
+  void spDiagEmit("gemini-safety-recovery", {
+    phase: "batch_split_start",
+    finishReason: blockErr.finishReason || null,
+    promptBlockReason: blockErr.promptBlockReason || null,
+    safetyRatings: blockErr.safetyRatings || null,
+    harassmentHate: pickHarassmentHateFromRatings(blockErr.safetyRatings),
+    blockedRequestIds: Array.isArray(blockErr.blockedRequestIds)
+      ? blockErr.blockedRequestIds.slice()
+      : null,
+    blockedBatchTexts: Array.isArray(blockErr.blockedBatchTexts)
+      ? blockErr.blockedBatchTexts.slice()
+      : null,
+    cueCount: texts.length
+  });
+
+  const recovered = [];
+  const cueResults = [];
+  let usedModel = blockErr.attemptedModelId || null;
+
+  for (let i = 0; i < texts.length; i++) {
+    jobCtl?.assertActive?.();
+    const originalText = typeof texts[i] === "string" ? texts[i] : String(texts[i] ?? "");
+    const singleMeta = meta[i] ? [meta[i]] : [];
+    const singleCtx = ctxArr && ctxArr[i] != null ? [ctxArr[i]] : null;
+    const requestId =
+      meta[i] && typeof meta[i].requestId === "string" ? meta[i].requestId : null;
+    let cueRow = null;
+    let maskingApplied = false;
+    let skipReason = null;
+    let cueDiag = null;
+
+    const singleCallOpts = {
+      snapshotModel: modelName,
+      pinEval
+    };
+
+    try {
+      const res = await executeGeminiCallWithAdaptiveModel(
+        [originalText],
+        apiKey,
+        systemPrompt,
+        singleMeta,
+        includeProfiles,
+        includeRequestIds,
+        singleCtx,
+        jobCtl,
+        singleCallOpts
+      );
+      cueRow = res.translationsKeyed && res.translationsKeyed[0] ? res.translationsKeyed[0] : null;
+      usedModel = res.usedModel || usedModel;
+      if (cueRow && res.responseSafety) {
+        cueDiag = buildCueRetryDiagFromResponseSafety(res.responseSafety);
+      } else if (cueRow) {
+        cueDiag = buildCueRetryDiagFromResponseSafety(null);
+      }
+    } catch (e1) {
+      if (!isGeminiContentBlockedError(e1)) {
+        cueDiag = buildCueRetryDiagFromError(e1);
+        skipReason = "non_content_error";
+      } else {
+        const masked =
+          spSafetyRec && typeof spSafetyRec.applySafetyMinimalMask === "function"
+            ? spSafetyRec.applySafetyMinimalMask(originalText)
+            : originalText;
+        if (masked !== originalText) {
+          maskingApplied = true;
+          try {
+            const res2 = await executeGeminiCallWithAdaptiveModel(
+              [masked],
+              apiKey,
+              systemPrompt,
+              singleMeta,
+              includeProfiles,
+              includeRequestIds,
+              singleCtx,
+              jobCtl,
+              singleCallOpts
+            );
+            cueRow =
+              res2.translationsKeyed && res2.translationsKeyed[0] ? res2.translationsKeyed[0] : null;
+            usedModel = res2.usedModel || usedModel;
+            if (cueRow && res2.responseSafety) {
+              cueDiag = buildCueRetryDiagFromResponseSafety(res2.responseSafety);
+            } else if (cueRow) {
+              cueDiag = buildCueRetryDiagFromResponseSafety(null);
+            }
+          } catch (e2) {
+            cueDiag = buildCueRetryDiagFromError(e2);
+            skipReason = "masked_retry_failed";
+          }
+        } else {
+          cueDiag = buildCueRetryDiagFromError(e1);
+          skipReason = "mask_not_applicable";
+        }
+      }
+    }
+
+    if (!cueDiag) {
+      cueDiag = cueRow
+        ? buildCueRetryDiagFromResponseSafety(null)
+        : buildCueRetryDiagFromError(null);
+    }
+
+    void spDiagEmit("gemini-safety-cue-retry", {
+      cueIndex: i,
+      requestId,
+      sourceText: originalText,
+      maskingApplied,
+      skipReason,
+      ...cueDiag
+    });
+
+    cueResults.push({
+      requestId,
+      cueIndex: i,
+      sourceText: originalText,
+      maskingApplied,
+      skipReason,
+      ...cueDiag
+    });
+    if (cueRow) recovered.push(cueRow);
+  }
+
+  void spDiagEmit("gemini-safety-recovery", {
+    phase: "batch_split_complete",
+    successCount: recovered.length,
+    failCount: texts.length - recovered.length,
+    cueResults
+  });
+
+  if (!recovered.length) throw blockErr;
+  return {
+    translationsKeyed: recovered,
+    usedModel: usedModel || getGeminiStandardModelId(),
+    partialRecovery: recovered.length < texts.length
+  };
+}
+
 /**
  * Gemini API による翻訳（小寺陽子・桑原あつし節。口調は確認済み話者のプロファイル）
  */
-async function translateWithGemini(texts, apiKey, style = "kotera", targetLang = "JA", modelName = "gemini-flash-latest", lineMeta = null, contextPackets = null, job = null) {
+async function translateWithGemini(texts, apiKey, style = "kotera", targetLang = "JA", modelName = "gemini-3.5-flash-lite", lineMeta = null, contextPackets = null, job = null) {
   if (!apiKey) throw new Error("Gemini APIキーが設定されていません。");
   const jobCtl = job || null;
 
@@ -1177,6 +3338,8 @@ async function translateWithGemini(texts, apiKey, style = "kotera", targetLang =
   if (style === "kotera") {
     styleInstruction = `
 【kotera：日本版吹替風（翻訳：小寺陽子、監修：クリスチャン・ストームズ、演出：桑原あつしを参考。全セリフの公式準拠を保証しない）】
+
+${FICTION_SUBTITLE_TRANSLATION_PREAMBLE}
 
 ${KOTERA_PURPOSE}
 
@@ -1245,18 +3408,35 @@ ${styleInstruction}
   const results = [];
   let usedModel = null;
 
+  const chunkCallOpts = {
+    apiKey,
+    systemPrompt,
+    includeProfiles,
+    includeRequestIds,
+    jobCtl,
+    modelName,
+    pinEval
+  };
+
   async function runChunk(chunk) {
-    return executeGeminiCallWithAdaptiveModel(
-      chunk.texts,
-      apiKey,
-      systemPrompt,
-      includeProfiles ? chunk.meta : null,
-      includeProfiles,
-      includeRequestIds,
-      chunk.ctx,
-      jobCtl,
-      { snapshotModel: modelName, pinEval }
-    );
+    try {
+      return await executeGeminiCallWithAdaptiveModel(
+        chunk.texts,
+        apiKey,
+        systemPrompt,
+        chunk.meta,
+        includeProfiles,
+        includeRequestIds,
+        chunk.ctx,
+        jobCtl,
+        { snapshotModel: modelName, pinEval }
+      );
+    } catch (err) {
+      if (isGeminiContentBlockedError(err)) {
+        return recoverGeminiChunkAfterContentBlock(err, chunk, chunkCallOpts);
+      }
+      throw err;
+    }
   }
 
   if (chunks.length > 0) {
@@ -1282,7 +3462,66 @@ ${styleInstruction}
 }
 
 /**
- * 許可リスト内で最大候補数まで切替。評価バッチは pin。
+ * 全候補が除外された時のサマリー診断（読み取り専用・APIキーは出さない）。
+ * 各モデルの永久/一時除外と理由を区別して出力する。
+ */
+function logModelExcludeSummary(attempted) {
+  if (!spModelSel) return;
+  const now = Date.now();
+  if (typeof spModelSel.pruneStaleExcludedMeta === "function") {
+    spModelSel.pruneStaleExcludedMeta(geminiRuntime, now);
+  }
+  // 静的リストだけでなく、一覧から自動取得した Lite も診断に載せる
+  // （新 Lite が使われていない原因を切り分けるには、候補実体が可視化されていないと調べられない）。
+  const allowlist = spModelSel.listLiteIds(
+    (spModelSel.getEligibleIdsFromRuntime(geminiRuntime) || []).concat(
+      spModelSel.candidateIdsInOrder()
+    )
+  );
+  const unavailable = (geminiRuntime && geminiRuntime.unavailableModels) || {};
+  const excluded = (geminiRuntime && geminiRuntime.excludedUntil) || new Map();
+  const excludedMeta =
+    geminiRuntime && geminiRuntime.excludedMeta && typeof geminiRuntime.excludedMeta === "object"
+      ? geminiRuntime.excludedMeta
+      : {};
+  const perModel = allowlist.map((id) => {
+    const perm = unavailable[id];
+    const until = excluded instanceof Map ? excluded.get(id) : excluded[id];
+    const meta = excludedMeta[id];
+    let state = "eligible";
+    if (perm && perm.reason) state = "permanent";
+    else if (typeof until === "number" && until > now) state = "temporary";
+    const exclusionKind =
+      state === "permanent"
+        ? perm && perm.reason
+          ? perm.reason
+          : null
+        : state === "temporary" && meta && meta.kind
+          ? meta.kind
+          : state === "temporary"
+            ? "unknown_transient"
+            : null;
+    return {
+      modelId: id,
+      state,
+      reason: perm && perm.reason ? perm.reason : null,
+      exclusionKind,
+      excludedSince:
+        state === "temporary" && meta && typeof meta.since === "number" ? meta.since : null,
+      excludedUntil: typeof until === "number" ? until : null
+    };
+  });
+  void spDiagEmit("model-exclude-summary", {
+    stage: "all_candidates_blocked",
+    attempted: Array.isArray(attempted) ? attempted.slice() : [],
+    perModel,
+    runtimeReason: snapshotGeminiReasonContext(),
+    modelsCooling: evaluateModelsCooling(now)
+  });
+}
+
+/**
+ * Lite 候補のみを最大候補数まで切替。評価バッチは pin でも Lite 以外へ迂回しない。
  */
 async function executeGeminiCallWithAdaptiveModel(
   chunkTexts,
@@ -1298,7 +3537,9 @@ async function executeGeminiCallWithAdaptiveModel(
   const opts = options || {};
   const pinEval = opts.pinEval === true;
   const snapshotModel = opts.snapshotModel ? String(opts.snapshotModel) : null;
-  const maxSwitches = spModelSel ? spModelSel.candidateIdsInOrder().length : 1;
+  // 静的リスト長は下限。一覧から自動取得した Lite が増えると試行順も伸びるため、
+  // これを上限に使うと末尾の Lite（3.1 等）が 1 回も呼ばれない。
+  const staticCandidateCount = spModelSel ? spModelSel.candidateIdsInOrder().length : 1;
   let switchCount = 0;
   let lastError = null;
   let sharedQuotaSeen = false;
@@ -1313,21 +3554,43 @@ async function executeGeminiCallWithAdaptiveModel(
 
   const models = spModelSel
     ? spModelSel.buildModelAttemptOrder(geminiRuntime, { snapshotModel, pinEval })
-  : [getGeminiStandardModelId()];
+    : (() => {
+        const id = getGeminiStandardModelId();
+        return id ? [id] : [];
+      })();
 
   if (!models.length) {
+    // 一覧空/取得失敗/許可リスト不一致を切り分ける診断
+    const listCache = geminiRuntime && geminiRuntime.listCache ? geminiRuntime.listCache : null;
+    void spDiagBgLog("model-allowlist-diag", {
+      stage: "empty_attempt_order",
+      hasListCache: !!listCache,
+      cachedAvailableIds: listCache && Array.isArray(listCache.availableIds)
+        ? listCache.availableIds
+        : null,
+      cachedApiVersion: listCache ? listCache.apiVersion : null,
+      halted: spModelSel ? spModelSel.isGeminiHalted(geminiRuntime) : null,
+      haltDetail: geminiRuntime && geminiRuntime.geminiHalt
+        ? String(geminiRuntime.geminiHalt.detail || "")
+        : null
+    });
+    // 3モデル全除外時: 各モデルの除外理由を区別して出力
+    logModelExcludeSummary(modelsAttempted);
     const err = makeNoEligibleGeminiError();
     err.failureStage = "empty_attempt_order";
     throw err;
   }
   await waitForGeminiSendPause(job);
-  for (const model of models) {
-    if (switchCount >= maxSwitches) break;
+  const loopOpts = { snapshotModel, pinEval };
+  const attemptQueue = models.slice();
+  const maxSwitches = Math.max(staticCandidateCount, attemptQueue.length);
+  for (let qi = 0; qi < attemptQueue.length && switchCount < maxSwitches; qi++) {
+    const model = attemptQueue[qi];
     job?.assertActive?.();
     try {
       await waitForGeminiSendPause(job);
       httpSendCount++;
-      const translationsKeyed = await executeGeminiCall(
+      const callOut = await executeGeminiCall(
         chunkTexts,
         apiKey,
         systemPrompt,
@@ -1338,20 +3601,40 @@ async function executeGeminiCallWithAdaptiveModel(
         contextPackets,
         job
       );
+      const translationsKeyed = callOut.rows;
       if (spModelSel && !pinEval) {
         await withGeminiModelOps(async () => {
           spModelSel.clearModelUnavailable(geminiRuntime, model);
-          spModelSel.activateModel(geminiRuntime, model, switchCount > 0 ? "switched_after_error" : "success");
+          bgActivateGeminiModel(model, switchCount > 0 ? "switched_after_error" : "success");
           await persistGeminiRuntime();
         });
       }
-      return { translationsKeyed, usedModel: model };
+      return {
+        translationsKeyed,
+        usedModel: model,
+        responseSafety: callOut.responseSafety || null
+      };
     } catch (err) {
       lastError = err;
       err.attemptedModelId = err.attemptedModelId || model;
       err.geminiHttpSendCount = httpSendCount;
       err.geminiModelsAttempted = modelsAttempted.concat(err.attemptedModelId ? [err.attemptedModelId] : []);
+      // ジョブ期限超過／中断はモデル切替せず即時伝播（一時除外への変換を防ぐ）
+      if (err.failureStage === "job_deadline" ||
+          (job && job.abortSignal && job.abortSignal.aborted) ||
+          (job && typeof job.deadlineAt === "number" && Date.now() >= job.deadlineAt) ||
+          /Aborted|deadline exceeded/i.test((err && err.message) || "")) {
+        job?.assertActive?.();
+        const e = new Error("Translation job deadline exceeded");
+        e.isRetryable = false;
+        e.failureStage = "job_deadline";
+        throw e;
+      }
       if (err.failureStage === "gemini_keyed_parse" || err.parseReason) {
+        err.modelSwitchEligible = false;
+        break;
+      }
+      if (isGeminiContentBlockedError(err)) {
         err.modelSwitchEligible = false;
         break;
       }
@@ -1376,8 +3659,11 @@ async function executeGeminiCallWithAdaptiveModel(
       if (!cls.switchable && cls.kind !== "rate_limit_short") break;
       await withGeminiModelOps(async () => {
         const now = Date.now();
+        let exclusionType = "none";
+        let excludedUntil = null;
         if (cls.permanentUnavailable || cls.kind === "free_tier_limit_zero") {
           spModelSel.markModelUnavailable(geminiRuntime, model, cls.kind);
+          exclusionType = "permanent";
         } else if (cls.excludeModel || cls.kind === "rate_limit_short") {
           const until = cls.kind === "rate_limit_short" && spSendPace
             ? spSendPace.rateLimitPauseUntilFromClassification(cls, now)
@@ -1387,19 +3673,81 @@ async function executeGeminiCallWithAdaptiveModel(
                 ? cls.excludeUntilMs
                 : now + 15 * 60 * 1000;
           spModelSel.excludeModel(geminiRuntime, model, until, cls.kind);
+          exclusionType = "temporary";
+          excludedUntil = until;
           if (cls.kind === "rate_limit_short" && spSendPace) {
             spSendPace.noteGeminiSendPause(geminiRuntime, until);
           }
         }
         const eligible = spModelSel.getEligibleIdsFromRuntime(geminiRuntime);
-        const next = spModelSel.pickFirstUsableCandidate(geminiRuntime, eligible, now);
-        if (next && next !== model) {
-          spModelSel.activateModel(geminiRuntime, next, cls.kind);
-        } else if (
+        const next = spModelSel.pickFirstUsableCandidate(
+          geminiRuntime,
+          eligible,
+          now
+        );
+        const haltWouldApply =
           !next &&
-          spModelSel.shouldSetHaltWhenNoGeminiCandidate(geminiRuntime, eligible, now, cls.kind)
-        ) {
-          spModelSel.setGeminiHalt(geminiRuntime, "no_eligible_model", "all_candidates_blocked");
+          spModelSel.shouldSetHaltWhenNoGeminiCandidate(geminiRuntime, eligible, now, cls.kind);
+        let retryHints = null;
+        if (spModelSel && typeof spModelSel.parseErrorBody === "function") {
+          const parsed = spModelSel.parseErrorBody(bodyText);
+          const msgLower = String(parsed.message || "").toLowerCase();
+          const retryFromBody =
+            typeof spModelSel.parseRetryDelayMsFromDetails === "function"
+              ? spModelSel.parseRetryDelayMsFromDetails(parsed.details)
+              : null;
+          retryHints = {
+            hasRetryInfo: retryFromBody != null && retryFromBody > 0,
+            retryDelayMsFromBody: retryFromBody,
+            messageHasQuota: msgLower.includes("quota"),
+            messageHasResourceExhausted:
+              msgLower.includes("resource_exhausted") || msgLower.includes("resource exhausted")
+          };
+        }
+        // モデル除外の理由を診断（APIキーは出さない）
+        void spDiagEmit("model-exclude-diag", {
+          modelId: model,
+          httpStatus: status,
+          errorCode: err.errorCode ?? err.code ?? null,
+          errorStatus: err.errorStatus ?? err.status ?? null,
+          kind: cls.kind,
+          exclusionType,
+          excludedUntil,
+          retryAfterMs: cls.retryAfterMs ?? err.retryAfterMs ?? null,
+          quotaRetryAt: cls.quotaRetryAt ?? err.quotaRetryAt ?? null,
+          retryHints,
+          failureCount: modelsAttempted.filter((m) => m === model).length,
+          remainingEligible: eligible.length,
+          nextModel: next || null,
+          haltWouldApply,
+          haltSkippedTransient: !next && !haltWouldApply,
+          message: String(bodyText).slice(0, 200)
+        });
+        if (next && next !== model) {
+          bgActivateGeminiModel(next, cls.kind);
+        } else if (haltWouldApply) {
+          // halt を掛ける時点の「全候補の最も早い解除予定」を一緒に記録する。
+          // これが無いと content 側は指数バックオフ（60s→300s）で空振りプローブを打つことになる。
+          const coolingAtHalt = evaluateModelsCooling(Date.now());
+          spModelSel.setGeminiHalt(
+            geminiRuntime,
+            "no_eligible_model",
+            "all_candidates_blocked",
+            coolingAtHalt.cooling
+              ? { cooling: true, retryAfterMs: coolingAtHalt.retryAfterMs }
+              : null
+          );
+          traceRuntimeReasonUpdate("set_gemini_halt", {
+            errorKind: cls.kind,
+            detail: "all_candidates_blocked",
+            cooling: coolingAtHalt.cooling === true,
+            retryAfterMs: coolingAtHalt.retryAfterMs ?? null
+          });
+        } else if (!next) {
+          traceRuntimeReasonUpdate("all_blocked_transient_cooling", {
+            errorKind: cls.kind,
+            haltSkippedTransient: true
+          });
         }
         await persistGeminiRuntime();
       });
@@ -1413,12 +3761,24 @@ async function executeGeminiCallWithAdaptiveModel(
         );
         if (next && next !== model) {
           switchCount++;
+          const rebuiltRate = spModelSel.buildModelAttemptOrder(geminiRuntime, loopOpts);
+          for (const id of rebuiltRate) {
+            if (modelsAttempted.includes(id)) continue;
+            if (attemptQueue.includes(id)) continue;
+            attemptQueue.push(id);
+          }
           continue;
         }
         break;
       }
       if (!cls.switchable) break;
       switchCount++;
+      const rebuilt = spModelSel.buildModelAttemptOrder(geminiRuntime, loopOpts);
+      for (const id of rebuilt) {
+        if (modelsAttempted.includes(id)) continue;
+        if (attemptQueue.includes(id)) continue;
+        attemptQueue.push(id);
+      }
       continue;
     }
   }
@@ -1431,6 +3791,60 @@ async function executeGeminiCallWithAdaptiveModel(
     }
     if (!Array.isArray(lastError.geminiModelsAttempted) || !lastError.geminiModelsAttempted.length) {
       lastError.geminiModelsAttempted = modelsAttempted.length ? modelsAttempted.slice() : [];
+    }
+    // 解析失敗（gemini_keyed_parse）は「全候補が除外された」わけではない。
+    // モデル除外サマリーを出すと all_candidates_blocked と誤表示されるため、
+    // 解析失敗時は解析エラー専用の診断だけを出し、除外サマリーは出さない。
+    const isParseFailure =
+      lastError.failureStage === "gemini_keyed_parse" || !!lastError.parseReason;
+    const isContentBlock = isGeminiContentBlockedError(lastError);
+    if (isParseFailure) {
+      void spDiagBgLog("gemini-parse-fail", {
+        stage: "gemini_keyed_parse",
+        modelId: lastError.attemptedModelId || null,
+        parseReason: lastError.parseReason || null,
+        rowIssue: lastError.rowIssue || null,
+        responseKind: lastError.responseKind || null,
+        httpSucceeded: lastError.httpSucceeded === true,
+        modelsAttempted: Array.isArray(lastError.geminiModelsAttempted)
+          ? lastError.geminiModelsAttempted.slice()
+          : []
+      });
+    } else if (isContentBlock) {
+      void spDiagEmit("gemini-content-block", {
+        failureStage: "gemini_content_blocked",
+        modelId: lastError.attemptedModelId || null,
+        finishReason: lastError.finishReason || null,
+        promptBlockReason: lastError.promptBlockReason || null,
+        safetyRatings: lastError.safetyRatings || null,
+        harassmentHate: pickHarassmentHateFromRatings(lastError.safetyRatings),
+        blockedRequestIds: Array.isArray(lastError.blockedRequestIds)
+          ? lastError.blockedRequestIds.slice()
+          : null,
+        blockedBatchTexts: Array.isArray(lastError.blockedBatchTexts)
+          ? lastError.blockedBatchTexts.slice()
+          : null,
+        httpStatus: lastError.httpStatus ?? 200,
+        geminiErrorKind: lastError.geminiErrorKind || "content_blocked",
+        httpSucceeded: lastError.httpSucceeded === true,
+        modelsAttempted: Array.isArray(lastError.geminiModelsAttempted)
+          ? lastError.geminiModelsAttempted.slice()
+          : []
+      });
+    } else {
+      logModelExcludeSummary(modelsAttempted);
+    }
+    if (shouldThrowModelsCoolingAfterAdaptiveExhaustion(lastError, sharedQuotaSeen)) {
+      const cooling = evaluateModelsCooling(Date.now());
+      if (spModelSel.isGeminiHalted(geminiRuntime)) {
+        spModelSel.clearGeminiHalt(geminiRuntime);
+        await persistGeminiRuntime();
+      }
+      const coolErr = makeModelsCoolingError(cooling.retryAfterMs);
+      coolErr.geminiHttpSendCount = lastError.geminiHttpSendCount;
+      coolErr.geminiModelsAttempted = lastError.geminiModelsAttempted;
+      coolErr.failureStage = "gemini_model_switch_cooling";
+      throw coolErr;
     }
     throw lastError;
   }
@@ -1592,12 +4006,65 @@ function parseGeminiTranslationArray(rawText, expectedCount) {
   throw err;
 }
 
+function blockedBatchTextsForDiag(chunkTexts, idCheck) {
+  const list = Array.isArray(chunkTexts) ? chunkTexts : [];
+  if (!idCheck || !idCheck.ok || !Array.isArray(idCheck.ids)) return null;
+  const texts = list.map((t) => (typeof t === "string" ? t : String(t ?? "")));
+  if (texts.length !== idCheck.ids.length) return null;
+  return texts.slice();
+}
+
+function throwGeminiEmptyCandidateError(model, data, candidate, lineMeta, chunkTexts) {
+  const safety =
+    spModelSel && typeof spModelSel.summarizeGeminiGenerateContentSafety === "function"
+      ? spModelSel.summarizeGeminiGenerateContentSafety(data, candidate)
+      : {
+          finishReason: candidate?.finishReason || null,
+          promptBlockReason: null,
+          safetyRatings: null
+        };
+  const labelReason =
+    safety.finishReason ||
+    safety.promptBlockReason ||
+    (candidate ? "EMPTY" : "NO_CANDIDATE");
+  const contentBlocked =
+    spModelSel && typeof spModelSel.isGeminiContentBlockedSignal === "function"
+      ? spModelSel.isGeminiContentBlockedSignal(safety.finishReason, safety.promptBlockReason)
+      : labelReason === "SAFETY";
+  const count = Array.isArray(chunkTexts) ? chunkTexts.length : 0;
+  const idCheck = collectRequestIdsForBatch(lineMeta, count);
+  const err = new Error(`Geminiから応答を取得できませんでした (理由: ${labelReason})`);
+  err.attemptedModelId = model;
+  err.httpSucceeded = true;
+  err.httpStatus = 200;
+  err.status = 200;
+  err.finishReason = safety.finishReason;
+  err.promptBlockReason = safety.promptBlockReason;
+  err.safetyRatings = safety.safetyRatings;
+  err.blockedRequestIds = idCheck.ok ? idCheck.ids : null;
+  if (contentBlocked) {
+    err.responseKind = "gemini_content_blocked";
+    err.failureStage = "gemini_content_blocked";
+    err.geminiErrorKind = "content_blocked";
+    err.isRetryable = false;
+    err.modelSwitchEligible = false;
+    err.blockedBatchTexts = blockedBatchTextsForDiag(chunkTexts, idCheck);
+  } else {
+    err.responseKind = "gemini_empty_candidate";
+    err.failureStage = "gemini_empty_candidate";
+    err.geminiErrorKind = "empty_response";
+    err.isRetryable = true;
+  }
+  throw err;
+}
+
 /**
  * Gemini 単体呼び出し
  */
 async function executeGeminiCall(chunkTexts, apiKey, systemPrompt, modelName, lineMeta, includeProfiles, includeRequestIds, contextPackets, job = null) {
   job?.assertActive?.();
   const model = modelName || getGeminiStandardModelId();
+  if (!model) throw makeNoEligibleGeminiError();
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
   const promptText = buildTranslationPrompt(
@@ -1616,11 +4083,11 @@ async function executeGeminiCall(chunkTexts, apiKey, systemPrompt, modelName, li
     { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_ONLY_HIGH" }
   ];
 
-  let res = await sendApiRequest(url, promptText, safetySettings, true, job?.abortSignal);
+  let res = await sendApiRequest(url, promptText, safetySettings, true, job?.abortSignal, job);
 
   if (!res.ok && res.status === 400) {
     job?.assertActive?.();
-    res = await sendApiRequest(url, promptText, null, false, job?.abortSignal);
+    res = await sendApiRequest(url, promptText, null, false, job?.abortSignal, job);
   }
 
   if (!res.ok) {
@@ -1654,18 +4121,18 @@ async function executeGeminiCall(chunkTexts, apiKey, systemPrompt, modelName, li
   const data = await res.json();
   const candidate = data.candidates?.[0];
   if (!candidate || !candidate.content?.parts?.[0]?.text) {
-    const reason = candidate?.finishReason || "EMPTY";
-    throw new Error(`Geminiから応答を取得できませんでした (理由: ${reason})`);
+    throwGeminiEmptyCandidateError(model, data, candidate, lineMeta, chunkTexts);
   }
 
   const rawText = candidate.content.parts[0].text;
   const contract = getBatchResponseContract();
-  const requestIds = (lineMeta || []).map((row) => row && row.requestId).filter(Boolean);
-  if (!contract || requestIds.length !== chunkTexts.length) {
-    const err = new Error("requestId が不足しているため応答を受理できません");
+  const idCheck = collectRequestIdsForBatch(lineMeta, chunkTexts.length);
+  if (!contract || !idCheck.ok) {
+    const err = new Error(`requestId が不足しているため応答を受理できません (${idCheck.reason || "no_contract"})`);
     err.isRetryable = false;
     throw err;
   }
+  const requestIds = idCheck.ids;
   const parsed = contract.parseGeminiKeyedTranslationResponse(rawText, requestIds);
   if (!parsed.ok) {
     const err = new Error(`翻訳データの解析に失敗しました (${parsed.reason || "unknown"})`);
@@ -1678,7 +4145,15 @@ async function executeGeminiCall(chunkTexts, apiKey, systemPrompt, modelName, li
     err.responseKind = "gemini_keyed";
     throw err;
   }
-  return parsed.rows;
+  const responseSafety =
+    spModelSel && typeof spModelSel.summarizeGeminiGenerateContentSafety === "function"
+      ? spModelSel.summarizeGeminiGenerateContentSafety(data, candidate)
+      : {
+          finishReason: candidate?.finishReason || null,
+          promptBlockReason: null,
+          safetyRatings: null
+        };
+  return { rows: parsed.rows, responseSafety };
 }
 
 function parseGeminiKeyedTranslationResponse(rawText, expectedIds) {
@@ -1689,7 +4164,7 @@ function parseGeminiKeyedTranslationResponse(rawText, expectedIds) {
   return contract.parseGeminiKeyedTranslationResponse(rawText, expectedIds);
 }
 
-async function sendApiRequest(url, promptText, safetySettings, useJsonMode, abortSignal) {
+async function sendApiRequest(url, promptText, safetySettings, useJsonMode, abortSignal, job) {
   const body = {
     contents: [
       {
@@ -1703,6 +4178,17 @@ async function sendApiRequest(url, promptText, safetySettings, useJsonMode, abor
 
   if (useJsonMode) {
     body.generationConfig.responseMimeType = "application/json";
+    body.generationConfig.responseSchema = {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          requestId: { type: "STRING" },
+          text: { type: "STRING" }
+        },
+        required: ["requestId", "text"]
+      }
+    };
   }
   if (safetySettings) {
     body.safetySettings = safetySettings;
@@ -1716,7 +4202,67 @@ async function sendApiRequest(url, promptText, safetySettings, useJsonMode, abor
   if (abortSignal) {
     fetchOpts.signal = abortSignal;
   }
-  return await fetch(url, fetchOpts);
+  // 全タブ共通の送信間隔ゲート（実HTTP送信直前）。チャンク分割・再試行・
+  // モデル切替・複数タブの同時要求をまとめて制限する。
+  // ゲート内で判定→枠確保を直列化し、送信枠の二重取得を防ぐ。
+  if (spSendPace && typeof spSendPace.awaitSendIntervalGate === "function") {
+    const m = String(url).match(/models\/([^:]+):generateContent/);
+    const modelId = m ? m[1] : "";
+    await spSendPace.awaitSendIntervalGate(geminiSendIntervalState, geminiRuntime, modelId);
+  }
+  // ゲート待機後にジョブの有効性と期限を再確認（待機中に中断・期限切れの可能性）
+  if (abortSignal && abortSignal.aborted) {
+    const err = new Error("Aborted");
+    err.isRetryable = false;
+    throw err;
+  }
+  if (job && typeof job.assertActive === "function") {
+    // 期限切れなら送信せず throw（次ジョブを妨げない）
+    job.assertActive();
+  }
+  // 全タブ共通の通信排他（fetch 開始～応答本文取得完了まで同時実行1）。
+  // 成功・失敗・中断のすべてで finally により解放する。
+  const releaseLock = spSendPace && typeof spSendPace.acquireSendLock === "function"
+    ? await spSendPace.acquireSendLock(geminiSendIntervalState)
+    : null;
+  try {
+    const res = await fetch(url, fetchOpts);
+    // 本文をここで読み切り、ロック解放後も呼び出し元が読めるようバッファする。
+    // text() が無いモック等では json() でフォールバックする。
+    let bodyText = "";
+    try {
+      if (typeof res.text === "function") {
+        bodyText = await res.text();
+      } else if (typeof res.json === "function") {
+        bodyText = JSON.stringify(await res.json());
+      }
+    } catch (_e) {
+      bodyText = "";
+    }
+    return {
+      ok: res.ok,
+      status: res.status,
+      headers: res.headers,
+      text: async () => bodyText,
+      json: async () => JSON.parse(bodyText)
+    };
+  } catch (fetchErr) {
+    // fetch 途中の中断／ジョブ期限切れは、サーバーエラー(500)へ誤分類されて
+    // モデル一時除外に化けるのを防ぐため、deadline exceeded に正規化して伝播させる。
+    const deadlineReached =
+      (abortSignal && abortSignal.aborted) ||
+      (job && typeof job.deadlineAt === "number" && Date.now() >= job.deadlineAt) ||
+      /Aborted|deadline exceeded/i.test((fetchErr && fetchErr.message) || "");
+    if (deadlineReached) {
+      const e = new Error("Translation job deadline exceeded");
+      e.isRetryable = false;
+      e.failureStage = "job_deadline";
+      throw e;
+    }
+    throw fetchErr;
+  } finally {
+    if (typeof releaseLock === "function") releaseLock();
+  }
 }
 
 /**
@@ -1775,6 +4321,9 @@ async function translateWithDeepL(texts, apiKey, apiType, targetLang = "JA", job
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     classifyError,
+    collectRequestIdsForBatch,
+    geminiSendIntervalState,
+    sendApiRequest,
     buildBatchErrorResponse,
     getBatchDedupeKey,
     getGeminiStandardModelId,
@@ -1782,11 +4331,17 @@ if (typeof module !== "undefined" && module.exports) {
     resolveBatchModelName,
     executeGeminiCallWithFixedModel,
     executeGeminiCallWithAdaptiveModel,
+    spgtCaptureSubtitleGap,
+    spgtPruneStaleBuckets,
+    parseCacheKeyShape,
+    classifyLineKeyVariants,
     executeGeminiCallWithSmartFallback,
     ensureGeminiActiveFromList,
     prepareGeminiTranslationGate,
     reconcileGeminiRuntimeForApiKey,
     makeNoEligibleGeminiError,
+    makeModelsCoolingError,
+    evaluateModelsCooling,
     fetchAvailableGeminiModels,
     geminiRuntime,
     setGeminiRuntimeForTests(next) {
@@ -1804,6 +4359,7 @@ if (typeof module !== "undefined" && module.exports) {
     stripModelJsonFence,
     extractOutermostJsonArray,
     handleTranslateBatch,
+    recoverGeminiChunkAfterContentBlock,
     handleTestApiKey,
     translateWithDeepL,
     speechProfileApplies,
@@ -1818,6 +4374,7 @@ if (typeof module !== "undefined" && module.exports) {
     formatSimpleLineIdBlock,
     SIMPLE_TRANSLATION_DIRECTIVE,
     KOTERA_SUBTITLE_STYLE,
+    FICTION_SUBTITLE_TRANSLATION_PREAMBLE,
     KOTERA_PURPOSE,
     KOTERA_ACCURACY,
     KOTERA_CHARACTER_VOICE,

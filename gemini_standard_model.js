@@ -5,7 +5,7 @@
 (function (root) {
   const sel =
     typeof SpGeminiModelSelector !== "undefined" ? SpGeminiModelSelector : null;
-  const FALLBACK_ID = "gemini-flash-latest";
+  const FALLBACK_ID = "gemini-flash-lite-latest";
   const DEFAULT_ID = sel ? sel.DEFAULT_CANDIDATE_ID : FALLBACK_ID;
 
   function getDefaultCandidateId() {

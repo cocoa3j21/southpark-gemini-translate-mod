@@ -451,8 +451,8 @@ async function runAllTests() {
     const bgListener = runtimeMessageListeners[0];
     assert.ok(bgListener, "background.js の onMessage リスナーが登録されていること");
     bg.setGeminiRuntimeForTests({
-      listCache: { availableIds: ["gemini-flash-latest"] },
-      activeModelId: "gemini-flash-latest"
+      listCache: { availableIds: ["gemini-3.5-flash-lite"] },
+      activeModelId: "gemini-3.5-flash-lite"
     });
     bg.inFlightRequests.clear();
 
@@ -492,7 +492,7 @@ async function runAllTests() {
         status: 200,
         json: async () => ({
           models: [{
-            name: "models/gemini-flash-latest",
+            name: "models/gemini-3.5-flash-lite",
             supportedGenerationMethods: ["generateContent"]
           }]
         })

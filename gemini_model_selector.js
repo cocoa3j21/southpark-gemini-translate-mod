@@ -1,15 +1,18 @@
 /**
- * 無料利用を確認した Gemini 候補の許可リストとランタイム選択。
- * 一覧 API の掲載だけでは無料と見なさない（許可リストとの積集合のみ採用）。
+ * Gemini 候補の選択とランタイム選択。
+ * 静的リスト（VERIFIED_GEMINI_CANDIDATES）は「無料枠を確認済みの優先順」であり、
+ * 候補の合否ゲートではない。ゲートは常に Lite 判定 (isLiteCandidateId)。
+ * 一覧 API に出て generateContent 対応の Lite（例: gemini-3.1-flash-lite）は
+ * 自動で候補化する。非 Lite（gemini-flash-latest 等）は一覧に出ていても使わない。
  */
 (function (root) {
   const VERIFIED_GEMINI_CANDIDATES = [
     {
-      id: "gemini-flash-latest",
+      id: "gemini-flash-lite-latest",
       verifySource:
-        "Google AI for Developers 料金ページ・Flash 系の無料枠記載（https://ai.google.dev/gemini-api/docs/pricing ）と本拡張の従来既定",
-      verifyDate: "2026-11-11",
-      notes: "Google AI Studio キーで運用実績あり。プロジェクト別残量は API からは未確認"
+        "Gemini API モデルドキュメント（https://ai.google.dev/gemini-api/docs/models ）の gemini-flash-lite-latest。料金ページの無料枠一般記載を参照（https://ai.google.dev/gemini-api/docs/pricing ）",
+      verifyDate: "2026-11-28",
+      notes: "Lite 最優先。一覧API未掲載・新規ユーザー不可の場合は次の既知Liteへフォールバック。非Liteへは絶対に落ちない"
     },
     {
       id: "gemini-3.5-flash-lite",
@@ -19,18 +22,11 @@
       notes: "3.5 Lite 系。gemini-2.5-flash-lite が 404 NOT_FOUND（新規ユーザー利用不可）のため置換。プロジェクト別のアクセス制限・枠は API 一覧だけでは未確認"
     },
     {
-      id: "gemini-2.5-flash",
+      id: "gemini-2.5-flash-lite",
       verifySource:
-        "同上ドキュメントの gemini-2.5-flash。料金ページに Flash 系無料枠の記載あり（個別プロジェクトは未確認）",
-      verifyDate: "2026-11-12",
-      notes: "2.5 Flash バックアップ。2.5 系はキー/プロジェクトで利用不可のことがある"
-    },
-    {
-      id: "gemini-2.0-flash-lite",
-      verifySource:
-        "Gemini API モデルドキュメント（https://ai.google.dev/gemini-api/docs/models ）の gemini-2.0-flash-lite。料金ページの無料枠一般記載を参照（https://ai.google.dev/gemini-api/docs/pricing ）",
-      verifyDate: "2026-11-13",
-      notes: "2.0 Lite 系。既存3モデルより後ろの最終バックアップ。プロジェクト別の枠は API 一覧だけでは未確認"
+        "Gemini API モデルドキュメント（https://ai.google.dev/gemini-api/docs/models ）の gemini-2.5-flash-lite。料金ページの無料枠一般記載を参照（https://ai.google.dev/gemini-api/docs/pricing ）",
+      verifyDate: "2026-11-28",
+      notes: "2.5 Lite 系。プロジェクト別のアクセス制限・枠は API 一覧だけでは未確認"
     }
   ];
 
@@ -45,14 +41,76 @@
     return VERIFIED_GEMINI_CANDIDATES.map((c) => c.id);
   }
 
+  /** allowlist は Lite のみなので、先頭（既定＝gemini-flash-lite-latest）を返す */
+  function getDefaultLiteCandidateId() {
+    return candidateIdsInOrder().find((id) => isLiteCandidateId(id)) || null;
+  }
+
   function isAllowlistedModelId(modelId) {
     return typeof modelId === "string" && ALLOWED_MODEL_ID_SET.has(modelId);
+  }
+
+  /**
+   * 「名前に lite を含むが字幕翻訳に使えない」モデルの末尾語。
+   * 一覧 API は画像生成・音声合成・埋め込み系にも supportedGenerationMethods として
+   * generateContent を付けるため、/lite/ だけではこれらを翻訳候補に採用してしまう。
+   * 実測（2026-11-28）: gemini-3.8-flash-lite-tts が active になり 429 → モデル切替 →
+   * キャッシュ桶（キーにモデル名を含む）が移動して下訳が見えなくなり字幕が落ちた。
+   */
+  const NON_TRANSLATION_LITE_SUFFIXES = [
+    "-image",
+    "-tts",
+    "-audio",
+    "-live",
+    "-embed",
+    "-embedding"
+  ];
+
+  /** 別モダリティ専用の Lite 派生か（字幕翻訳には使わない） */
+  function isNonTranslationLiteVariant(modelId) {
+    if (typeof modelId !== "string") return false;
+    const id = modelId.toLowerCase();
+    return NON_TRANSLATION_LITE_SUFFIXES.some((sfx) => id.endsWith(sfx));
+  }
+
+  /**
+   * 通常の字幕翻訳で使える Lite 系か。
+   * 静的 allowlist に加え、一覧 API で出てきた未知の Lite 系も候補化する（自動更新）。
+   * 非 Lite（gemini-flash-latest / gemini-2.5-flash 等）と別モダリティ専用派生は必ず落ちる。
+   */
+  function isLiteCandidateId(modelId) {
+    return (
+      typeof modelId === "string" &&
+      /^gemini-/i.test(modelId) &&
+      /lite/i.test(modelId) &&
+      !isNonTranslationLiteVariant(modelId)
+    );
+  }
+
+  /** 一覧に出た Lite 候補（既知順を優先し、未知の Lite は末尾に継ぐ） */
+  function listLiteIds(availableIds) {
+    const seen = new Set();
+    const out = [];
+    const known = candidateIdsInOrder().filter(isLiteCandidateId);
+    for (const id of known) {
+      if (Array.isArray(availableIds) && availableIds.includes(id) && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+    for (const id of (Array.isArray(availableIds) ? availableIds : [])) {
+      if (isLiteCandidateId(id) && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+    return out;
   }
 
   function getEligibleIdsFromRuntime(runtime) {
     if (runtime && runtime.listCache && Array.isArray(runtime.listCache.availableIds)) {
       if (runtime.listCache.availableIds.length === 0) return [];
-      return runtime.listCache.availableIds.filter(isAllowlistedModelId);
+      return runtime.listCache.availableIds.filter(isLiteCandidateId);
     }
     return [];
   }
@@ -64,7 +122,9 @@
   }
 
   function isModelBlocked(runtime, modelId, nowMs) {
-    if (!isAllowlistedModelId(modelId)) return true;
+    // 非 Lite はここで一律ブロックする（getActiveModelId / pickFirstUsableCandidate /
+    // buildModelAttemptOrder は全てここを通るため、個別の除外判定は不要）
+    if (!isLiteCandidateId(modelId)) return true;
     if (isModelPermanentlyUnavailable(runtime, modelId)) return true;
     return isModelExcluded(runtime, modelId, nowMs);
   }
@@ -131,7 +191,10 @@
   function reevaluateHaltAndPick(runtime, intersectionIds, nowMs) {
     if (!runtime) return null;
     const now = typeof nowMs === "number" ? nowMs : Date.now();
-    const ids = (Array.isArray(intersectionIds) ? intersectionIds : []).filter(isAllowlistedModelId);
+    // ここは listCache.availableIds を上書きする。静的 allowlist で絞ると、
+    // 一覧で新しく出た Lite（3.1 等）を毎回消して永久に選ばれない状態になる。
+    // ゲートは Lite 判定に統一する（非 Lite はここで落ちる）。
+    const ids = (Array.isArray(intersectionIds) ? intersectionIds : []).filter(isLiteCandidateId);
     if (runtime.listCache && typeof runtime.listCache === "object") {
       runtime.listCache.availableIds = ids;
       runtime.listCache.at = Date.now();
@@ -184,20 +247,33 @@
     clearGeminiHalt(runtime);
     runtime.unavailableModels = {};
     runtime.excludedUntil = new Map();
+    runtime.excludedMeta = {};
     runtime.activeModelId = null;
     runtime.listCache = null;
     runtime.lastSwitchReason = "api_credential_changed";
     runtime.lastSwitchAt = Date.now();
   }
 
-  function setGeminiHalt(runtime, reason, detail) {
+  /**
+   * halt を記録する。
+   * @param {{cooling?: boolean, retryAfterMs?: number}|null} extra  待機ヒント。
+   *   全候補が「一時除外のみ」のときは解除予定時刻を持ち、content 側の再評価間隔を
+   *   指数バックオフではなく実時間に合わせるために使う（永久除外の判定はしない）。
+   */
+  function setGeminiHalt(runtime, reason, detail, extra) {
     if (!runtime) return;
-    runtime.geminiHalt = {
+    const halt = {
       active: true,
       reason: reason || "halt",
       detail: detail || null,
       since: Date.now()
     };
+    if (extra && typeof extra === "object") {
+      const retryMs = Number(extra.retryAfterMs);
+      if (extra.cooling === true) halt.cooling = true;
+      if (Number.isFinite(retryMs) && retryMs > 0) halt.retryAfterMs = Math.round(retryMs);
+    }
+    runtime.geminiHalt = halt;
     runtime.activeModelId = null;
     runtime.lastSwitchReason = reason || "halt";
     runtime.lastSwitchAt = Date.now();
@@ -212,16 +288,23 @@
     return !!(runtime && runtime.geminiHalt && runtime.geminiHalt.active === true);
   }
 
-  /** storage / 一覧由来の active を許可リストで再検証 */
+  /** storage / 一覧由来の active を Lite 基準で再検証する（非 Lite は起動時に落とす） */
   function sanitizeRuntimeModels(runtime) {
     if (!runtime) return;
-    if (runtime.activeModelId && !isAllowlistedModelId(runtime.activeModelId)) {
-      runtime.lastSwitchReason = "reject_non_allowlisted_active";
+    // allowlist 基準だと、一覧で新しく出た Lite の除外記録を毎回消して
+    // 404 を無限再試行してしまう。Lite 判定に統一する（非 Lite はここで必ず除去）。
+    if (runtime.activeModelId && !isLiteCandidateId(runtime.activeModelId)) {
+      runtime.lastSwitchReason = "reject_non_lite_active";
       runtime.activeModelId = null;
     }
     if (runtime.unavailableModels && typeof runtime.unavailableModels === "object") {
       for (const id of Object.keys(runtime.unavailableModels)) {
-        if (!isAllowlistedModelId(id)) delete runtime.unavailableModels[id];
+        if (!isLiteCandidateId(id)) delete runtime.unavailableModels[id];
+      }
+    }
+    if (runtime.excludedMeta && typeof runtime.excludedMeta === "object") {
+      for (const id of Object.keys(runtime.excludedMeta)) {
+        if (!isLiteCandidateId(id)) delete runtime.excludedMeta[id];
       }
     }
   }
@@ -248,6 +331,33 @@
       const row = listed.get(id);
       if (!row) continue;
       if (!row.methods.includes("generateContent")) continue;
+      out.push(id);
+    }
+    return out;
+  }
+
+  /**
+   * 一覧（generateContent 対応）∩ Lite 系。allowlist 順を優先し、
+   * allowlist になく一覧に出た Lite は末尾に継ぐ（＝候補を一覧から自動更新する）。
+   * 非 Lite はどれだけ一覧に出ていても候補にしない。
+   */
+  function intersectLiteWithApiModels(apiModels) {
+    const listed = new Map();
+    (apiModels || []).forEach((m) => {
+      const norm = normalizeListedModel(m);
+      if (norm && norm.id) listed.set(norm.id, norm);
+    });
+    const out = [];
+    for (const id of candidateIdsInOrder()) {
+      if (!isLiteCandidateId(id)) continue;
+      const row = listed.get(id);
+      if (!row || !row.methods.includes("generateContent")) continue;
+      out.push(id);
+    }
+    for (const entry of listed.entries()) {
+      const id = entry[0];
+      if (!isLiteCandidateId(id) || out.includes(id)) continue;
+      if (!entry[1].methods.includes("generateContent")) continue;
       out.push(id);
     }
     return out;
@@ -453,6 +563,14 @@
         if (typeof until === "number") excluded.set(id, until);
       }
     }
+    /**
+     * 除外理由のメタ（bg:1962 / :1971 が読む既存形状に寄せる）。
+     * excludedUntil（数値 Map）は触らないため既存 storage と互換（無ければ空）。
+     */
+    const excludedMeta =
+      s.excludedMeta && typeof s.excludedMeta === "object"
+        ? { ...s.excludedMeta }
+        : {};
     const unavailableModels =
       s.unavailableModels && typeof s.unavailableModels === "object"
         ? { ...s.unavailableModels }
@@ -466,6 +584,7 @@
       lastSwitchReason: typeof s.lastSwitchReason === "string" ? s.lastSwitchReason : null,
       lastSwitchAt: typeof s.lastSwitchAt === "number" ? s.lastSwitchAt : null,
       excludedUntil: excluded,
+      excludedMeta,
       unavailableModels,
       geminiHalt,
       sendPauseUntil: typeof s.sendPauseUntil === "number" ? s.sendPauseUntil : 0,
@@ -484,6 +603,7 @@
     const now = typeof nowMs === "number" ? nowMs : Date.now();
     if (until <= now) {
       runtime.excludedUntil.delete(modelId);
+      if (runtime.excludedMeta) delete runtime.excludedMeta[modelId];
       return false;
     }
     return true;
@@ -497,7 +617,7 @@
    * rate_limit_short / server_error かつ全候補が一時除外のみのときは false（期限待ち）。
    */
   function shouldSetHaltWhenNoGeminiCandidate(runtime, eligible, nowMs, errorKind) {
-    const ids = (Array.isArray(eligible) ? eligible : []).filter(isAllowlistedModelId);
+    const ids = (Array.isArray(eligible) ? eligible : []).filter(isLiteCandidateId);
     if (!ids.length) return true;
     if (!TRANSIENT_EXCLUDE_KINDS.has(errorKind)) return true;
     const now = typeof nowMs === "number" ? nowMs : Date.now();
@@ -511,10 +631,10 @@
   function pickFirstUsableCandidate(runtime, availableIds, nowMs) {
     const poolRaw =
       Array.isArray(availableIds) && availableIds.length > 0 ? availableIds : candidateIdsInOrder();
-    const pool = poolRaw.filter(isAllowlistedModelId);
+    // 既知の Lite 順を優先しつつ、一覧に出てきた未知の Lite も後段で候補化する
+    const pool = listLiteIds(poolRaw);
     const now = typeof nowMs === "number" ? nowMs : Date.now();
-    for (const id of candidateIdsInOrder()) {
-      if (!pool.includes(id)) continue;
+    for (const id of pool) {
       if (!isModelBlocked(runtime, id, now)) return id;
     }
     return null;
@@ -527,7 +647,7 @@
     if (
       runtime &&
       runtime.activeModelId &&
-      isAllowlistedModelId(runtime.activeModelId) &&
+      isLiteCandidateId(runtime.activeModelId) &&
       eligible.includes(runtime.activeModelId) &&
       !isModelBlocked(runtime, runtime.activeModelId, now)
     ) {
@@ -538,13 +658,14 @@
 
   function buildModelAttemptOrder(runtime, options) {
     const opts = options || {};
-    const eligible = getEligibleIdsFromRuntime(runtime).filter((id) => isAllowlistedModelId(id));
+    // 一覧由来の Lite を「既知順 → 未知の Lite」の順に正規化（自動更新で増えた Lite も試行対象）
+    const eligible = listLiteIds(getEligibleIdsFromRuntime(runtime));
     const now = Date.now();
     if (opts.pinEval === true) {
       const snap = opts.snapshotModel;
       if (
         snap &&
-        isAllowlistedModelId(snap) &&
+        isLiteCandidateId(snap) &&
         eligible.includes(snap) &&
         !isModelBlocked(runtime, snap, now)
       ) {
@@ -557,7 +678,7 @@
     const snap = opts.snapshotModel;
     if (
       snap &&
-      isAllowlistedModelId(snap) &&
+      isLiteCandidateId(snap) &&
       eligible.includes(snap) &&
       !isModelBlocked(runtime, snap, now)
     ) {
@@ -566,15 +687,14 @@
     const active = runtime && runtime.activeModelId;
     if (
       active &&
-      isAllowlistedModelId(active) &&
+      isLiteCandidateId(active) &&
       eligible.includes(active) &&
       !order.includes(active) &&
       !isModelBlocked(runtime, active, now)
     ) {
       order.push(active);
     }
-    for (const id of candidateIdsInOrder()) {
-      if (!eligible.includes(id)) continue;
+    for (const id of eligible) {
       if (!order.includes(id) && !isModelBlocked(runtime, id, now)) order.push(id);
     }
     return order;
@@ -582,12 +702,18 @@
 
   function excludeModel(runtime, modelId, untilMs, reason) {
     if (!runtime || !modelId) return;
+    const now = Date.now();
     runtime.excludedUntil.set(modelId, untilMs);
+    // 除外理由を候補ごとに保持する（bg の logModelExcludeSummary が excludedMeta.kind / .since を読む）
+    if (!runtime.excludedMeta || typeof runtime.excludedMeta !== "object") {
+      runtime.excludedMeta = {};
+    }
+    runtime.excludedMeta[modelId] = { kind: reason || "excluded", since: now };
     if (runtime.activeModelId === modelId) {
       runtime.activeModelId = null;
     }
     runtime.lastSwitchReason = reason || "excluded";
-    runtime.lastSwitchAt = Date.now();
+    runtime.lastSwitchAt = now;
   }
 
   function activateModel(runtime, modelId, reason) {
@@ -597,6 +723,27 @@
     runtime.lastSwitchAt = Date.now();
   }
 
+  /**
+   * excludedUntil と excludedMeta の対応を整える（bg:1949 が呼ぶが未実装だった）。
+   * 除外が無い／期限切れのエントリだけ消す。除外自体は解除しない（読み取り安全）。
+   * @returns {number} 削除したメタ数
+   */
+  function pruneStaleExcludedMeta(runtime, nowMs) {
+    if (!runtime || !runtime.excludedMeta || typeof runtime.excludedMeta !== "object") return 0;
+    const now = typeof nowMs === "number" ? nowMs : Date.now();
+    let removed = 0;
+    for (const id of Object.keys(runtime.excludedMeta)) {
+      const until = runtime.excludedUntil instanceof Map
+        ? runtime.excludedUntil.get(id)
+        : undefined;
+      if (typeof until !== "number" || until <= now) {
+        delete runtime.excludedMeta[id];
+        removed++;
+      }
+    }
+    return removed;
+  }
+
   function serializeRuntime(runtime) {
     sanitizeRuntimeModels(runtime);
     return {
@@ -604,12 +751,44 @@
       lastSwitchReason: runtime.lastSwitchReason,
       lastSwitchAt: runtime.lastSwitchAt,
       excludedUntil: Object.fromEntries(runtime.excludedUntil.entries()),
+      excludedMeta: runtime.excludedMeta && typeof runtime.excludedMeta === "object"
+        ? { ...runtime.excludedMeta }
+        : {},
       unavailableModels: runtime.unavailableModels || {},
       geminiHalt: runtime.geminiHalt || { active: false },
       sendPauseUntil: typeof runtime.sendPauseUntil === "number" ? runtime.sendPauseUntil : 0,
       listCache: runtime.listCache,
       apiKeyFingerprint: runtime.apiKeyFingerprint || null
     };
+  }
+
+  /**
+   * P0-1: 一時除外中の候補を列挙する（読み取り専用）。
+   * isModelExcluded() と違い excludedUntil / excludedMeta を削除しない＝診断が状態を変えない。
+   * switchReason は background 側の旧フォールバックと同じキーを残す（後方互換）。
+   * @returns {Array<{modelId:string, untilIso:string, remainMs:number, reason:?string, switchReason:?string}>}
+   */
+  function summarizeActiveTransientExclusions(runtime, nowMs) {
+    const out = [];
+    if (!runtime || !runtime.excludedUntil) return out;
+    const now = typeof nowMs === "number" ? nowMs : Date.now();
+    const ids = getEligibleIdsFromRuntime(runtime);
+    for (const id of ids) {
+      if (!isLiteCandidateId(id)) continue;
+      if (isModelPermanentlyUnavailable(runtime, id)) continue;
+      const until = runtime.excludedUntil.get(id);
+      if (typeof until !== "number" || until <= now) continue;
+      const meta = runtime.excludedMeta ? runtime.excludedMeta[id] : null;
+      const own = meta && meta.kind ? meta.kind : null;
+      out.push({
+        modelId: id,
+        untilIso: new Date(until).toISOString(),
+        remainMs: until - now,
+        reason: own || runtime.lastSwitchReason || null,
+        switchReason: runtime.lastSwitchReason || null
+      });
+    }
+    return out;
   }
 
   function summarizeModelBlocks(runtime, nowMs) {
@@ -697,6 +876,11 @@
     DEFAULT_CANDIDATE_ID,
     STORAGE_KEY,
     isAllowlistedModelId,
+    isLiteCandidateId,
+    isNonTranslationLiteVariant,
+    NON_TRANSLATION_LITE_SUFFIXES,
+    listLiteIds,
+    getDefaultLiteCandidateId,
     candidateIdsInOrder,
     getEligibleIdsFromRuntime,
     isModelPermanentlyUnavailable,
@@ -719,6 +903,7 @@
     sanitizeRuntimeModels,
     buildModelAttemptOrder,
     intersectAllowlistWithApiModels,
+    intersectLiteWithApiModels,
     messageIndicatesFreeTierLimitZero,
     classifyGeminiHttpError,
     enrichClassificationWithRetry,
@@ -734,6 +919,8 @@
     serializeRuntime,
     batchIsContextEvalComparison,
     parseErrorBody,
+    pruneStaleExcludedMeta,
+    summarizeActiveTransientExclusions,
     summarizeModelBlocks,
     buildCandidatePipelineReport,
     formatPipelineReportShort

@@ -32,14 +32,14 @@
     if (engine === "deepl") return "deepl-free";
     const gem =
       typeof SpGeminiStandardModel !== "undefined" ? SpGeminiStandardModel : null;
-    return gem ? gem.geminiModelTokenForCache(settings) : "gemini-flash-latest";
+    return gem ? gem.geminiModelTokenForCache(settings) : "gemini-flash-lite-latest";
   }
 
   function buildEpisodeCacheStorageKey(path, style, engine, model, revision, contextToken) {
     const ep = typeof path === "string" ? path : "";
     const sty = typeof style === "string" ? style : "simple";
     const eng = typeof engine === "string" ? engine : "gemini";
-    const mod = typeof model === "string" ? model : "gemini-flash-latest";
+    const mod = typeof model === "string" ? model : "gemini-flash-lite-latest";
     const rev = typeof revision === "number" ? revision : TRANSLATION_REVISION;
     const ctx = typeof contextToken === "string" ? contextToken : "ctx0";
     return `sp_cache_r${rev}_${encodeURIComponent(ep)}_${eng}_${encodeURIComponent(mod)}_${sty}_${ctx}`;

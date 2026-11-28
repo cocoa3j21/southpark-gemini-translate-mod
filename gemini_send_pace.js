@@ -4,8 +4,8 @@
 (function (root) {
   /** content→background 並列（Gemini 翻訳バッチ） */
   const MAX_CONCURRENT_GEMINI_BATCHES = 1;
-  /** 1分あたりの generateContent 相当送信上限（Free Tier RPM 余裕） */
-  const MAX_GEMINI_SENDS_PER_MINUTE = 4;
+  /** 1分あたりの generateContent 相当送信上限（Free Tier RPM 余裕。過去運用では 4→5 で長時間再生の枯渇を緩和） */
+  const MAX_GEMINI_SENDS_PER_MINUTE = 5;
   /** RetryInfo が無い分間429の除外・全体停止の既定（ms） */
   const DEFAULT_RATE_LIMIT_PAUSE_MS = 60 * 1000;
 

@@ -26,29 +26,28 @@ function test(name, fn) {
 console.log("=== Gemini allowlist: gemini-2.0-flash-lite ===\n");
 
 const EXPECTED = [
-  "gemini-flash-latest",
+  "gemini-flash-lite-latest",
   "gemini-3.5-flash-lite",
-  "gemini-2.5-flash",
-  "gemini-2.0-flash-lite"
+  "gemini-2.5-flash-lite"
 ];
 
-test("1. 4モデルが許可され、gemini-2.0-flash-lite は最後", () => {
+test("1. 3モデルが許可され、すべて Lite", () => {
   const ids = sel.candidateIdsInOrder();
   assert.deepStrictEqual(ids, EXPECTED);
-  assert.strictEqual(ids[ids.length - 1], "gemini-2.0-flash-lite");
-  assert.strictEqual(sel.isAllowlistedModelId("gemini-2.0-flash-lite"), true);
+  assert.strictEqual(ids[ids.length - 1], "gemini-2.5-flash-lite");
+  assert.ok(ids.every((id) => sel.isLiteCandidateId(id)));
+  assert.strictEqual(sel.isAllowlistedModelId("gemini-2.0-flash-lite"), false, "非 allowlist Lite は許可されない");
 });
 
-test("2. 既存3モデルが除外されると最後に gemini-2.0-flash-lite が選ばれる", () => {
+test("2. 既存2モデルが除外されると最後に gemini-2.5-flash-lite が選ばれる", () => {
   const rt = sel.createGeminiModelRuntime({
     listCache: { availableIds: EXPECTED.slice(), at: 1 }
   });
   const now = Date.now();
-  sel.excludeModel(rt, "gemini-flash-latest", now + 60000, "rate_limit_short");
+  sel.excludeModel(rt, "gemini-flash-lite-latest", now + 60000, "rate_limit_short");
   sel.excludeModel(rt, "gemini-3.5-flash-lite", now + 60000, "rate_limit_short");
-  sel.excludeModel(rt, "gemini-2.5-flash", now + 60000, "rate_limit_short");
   const picked = sel.pickFirstUsableCandidate(rt, EXPECTED, now);
-  assert.strictEqual(picked, "gemini-2.0-flash-lite");
+  assert.strictEqual(picked, "gemini-2.5-flash-lite");
 });
 
 (async () => {
@@ -71,7 +70,7 @@ test("2. 既存3モデルが除外されると最後に gemini-2.0-flash-lite �
       const m = u.match(/models\/([^:]+):generateContent/);
       const model = m ? m[1] : "";
       seenModels.push(model);
-      if (model !== "gemini-2.0-flash-lite") {
+      if (model !== "gemini-2.5-flash-lite") {
         return {
           ok: false,
           status: 503,
@@ -112,9 +111,9 @@ test("2. 既存3モデルが除外されると最後に gemini-2.0-flash-lite �
     {}
   );
 
-  assert.strictEqual(res.usedModel, "gemini-2.0-flash-lite", `usedModel=${res.usedModel}`);
+  assert.strictEqual(res.usedModel, "gemini-2.5-flash-lite", `usedModel=${res.usedModel}`);
   assert.deepStrictEqual(seenModels, EXPECTED);
-  console.log("  [PASS] 3. 既存3モデル503後に gemini-2.0-flash-lite で成功");
+  console.log("  [PASS] 3. 既存2モデル503後に gemini-2.5-flash-lite で成功");
   passed++;
 
   console.log(`\nResult: ${passed} passed`);
