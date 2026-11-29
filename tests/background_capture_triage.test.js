@@ -1039,6 +1039,155 @@ function baseRuntime(halt) {
   });
 
 
+  // ===== §10.6 測定盲区の解消（A/B/D: background.js のみ・content.js 不変） =====
+
+  const gapKey = "sp_cache_r11_" + encodeURIComponent("/ep/gap") + "_gemini_" +
+    encodeURIComponent("gemini-3.1-flash-lite") + "_kotera_ctx1";
+  delete store[diffKey];
+  store.sp_diag = true;
+  store[gapKey] = {
+    __format: "cue_v2", __revision: 11, __engine: "gemini", __model: "gemini-3.1-flash-lite",
+    lines: {
+      ["cue" + SEP + "donly" + SEP + "10" + SEP + "12" + SEP + "Stan" + SEP + "0"]: { trans: "訳D", orig: "Line D" }
+    }
+  };
+  store.sp_gemini_runtime_v1 = baseRuntime(null);
+  store.sp_gemini_runtime_v1.activeModelId = "gemini-3.1-flash-lite";
+  store.sp_diag_logs_v1 = {
+    logs: [
+      {
+        ts: T0 - 5000, stage: "cache-token", emitStage: "cache-token",
+        cacheToken: "gemini-3.1-flash-lite", activeModelId: "gemini-3.1-flash-lite"
+      },
+      // render は別 cue のみ。donly は render に一度も出てこない＝表示側キーが存在しない
+      {
+        ts: T0 - 4000, stage: "render", emitStage: "render", currentTime: 11,
+        shownCueIds: ["other"], translatedFlags: [true], resolveOutcomes: ["hit"],
+        keyParts: [["cue", "other", "10", "12", "Stan", "0"]]
+      },
+      {
+        ts: T0 - 3000, stage: "untranslated-report", emitStage: "untranslated-report",
+        episode: "/ep/gap", count: 1,
+        items: [{ cueId: "donly", currentTime: 11, reason: "保存エントリなし", resolveOutcome: "no_entry" }]
+      }
+    ]
+  };
+  const rGap = await capture();
+
+  await test("52. D層（render 未通過）を対象に含め、比較不能を 0件と区別する", () => {
+    const t = rGap.triage.find((x) => x.cueId === "donly");
+    assert.ok(t, "D層の cue が triage に無い: " + JSON.stringify(rGap.triage.map((x) => x.cueId)));
+    assert.strictEqual(t.layer, "D_保存済みで未描画");
+    assert.strictEqual(rGap.delay.stuckCount, 0, "stuck が立っている（旧 filter では此処で弾かれていた）: " + JSON.stringify(rGap.delay.stuckCues));
+    assert.ok(rGap.keyDiffTargeted >= 1, "targeted が立っていない: " + rGap.keyDiffTargeted);
+    const d = rGap.keyDiff.find((x) => x.cueId === "donly");
+    assert.ok(d, "keyDiff に D層が入っていない（filter 拡張が効いていない）");
+    assert.strictEqual(d.dispSide, "absent");
+    assert.strictEqual(d.cause, "disp_absent");
+    assert.strictEqual(d.compared, false);
+    assert.strictEqual(d.displayKey, null);
+    assert.strictEqual(rGap.keyDiffSummary.compared, 0, JSON.stringify(rGap.keyDiffSummary));
+    assert.ok(rGap.keyDiffSummary.dispSideAbsent >= 1, JSON.stringify(rGap.keyDiffSummary));
+    assert.ok(
+      rGap.notes.some((n) => String(n).indexOf("比較 0 件") >= 0),
+      "notes に比較不能が出ない: " + JSON.stringify(rGap.notes)
+    );
+  });
+
+  await test("53. 従来ケース（表示側キーあり）は非退化で cause / 桶キーが出る", () => {
+    assert.strictEqual(r8.keyDiff.length, 1, "件数が変わった（非退化でない）: " + r8.keyDiff.length);
+    const d = r8.keyDiff[0];
+    assert.strictEqual(d.dispSide, "present");
+    assert.strictEqual(d.compared, true);
+    assert.strictEqual(d.cause, "ctxfp_only", JSON.stringify(d));
+    assert.ok(d.storedBucketKey, "三点目の軸（桶キー）が無い");
+    assert.strictEqual(typeof d.storedBucketIsLive, "boolean");
+    assert.strictEqual(r8.keyDiffSummary.compared, 1, JSON.stringify(r8.keyDiffSummary));
+    assert.strictEqual(r8.keyDiffSummary.dispSideAbsent, 0);
+    assert.strictEqual(r8.keyDiffSummary.truncated, false);
+  });
+
+
+  store[gapKey].lines["cue" + SEP + "donly2" + SEP + "20" + SEP + "22" + SEP + "Stan" + SEP + "0"] =
+    { trans: "訳D2", orig: "Line D2" };
+  store.sp_diag_logs_v1.logs.push({
+    ts: T0 - 2000, stage: "untranslated-report", emitStage: "untranslated-report",
+    episode: "/ep/gap", count: 2,
+    items: [
+      { cueId: "donly", currentTime: 11, reason: "保存エントリなし", resolveOutcome: "no_entry" },
+      { cueId: "donly2", currentTime: 21, reason: "保存エントリなし", resolveOutcome: "no_entry" }
+    ]
+  });
+  const rLim = await capture({ keyDiffLimit: 1 });
+
+  await test("54. keyDiffLimit で打ち切り、truncated と「対象 N 件中 M 件」が出ます", () => {
+    assert.strictEqual(rLim.keyDiffTargeted, 2, "targeted=" + rLim.keyDiffTargeted);
+    assert.strictEqual(rLim.keyDiff.length, 1, "limit が効いていない");
+    assert.strictEqual(rLim.keyDiffTruncated, true);
+    assert.strictEqual(rLim.keyDiffSummary.truncated, true);
+    assert.ok(
+      rLim.notes.some((n) => String(n).indexOf("だけ比較") >= 0),
+      "打ち切りの notes が無い: " + JSON.stringify(rLim.notes)
+    );
+  });
+
+  await test("55. reportText の KEYDIFF 行に targeted / compared / dispSideAbsent が出る", () => {
+    const line = rLim.reportText.split("\n").find((l) => l.indexOf("KEYDIFF") === 0) || "";
+    assert.ok(line.indexOf('"targeted"') >= 0, line.slice(0, 200));
+    assert.ok(line.indexOf('"compared"') >= 0, line.slice(0, 200));
+    assert.ok(line.indexOf('"dispSideAbsent"') >= 0, line.slice(0, 200));
+    assert.ok(line.indexOf('"causeCounts"') >= 0, line.slice(0, 200));
+  });
+
+  // ---- 三点比較（表示側キー / 保存 lineKey / どの桶か）----
+  const liveK = "sp_cache_r11_" + encodeURIComponent("/ep/km") + "_gemini_" +
+    encodeURIComponent("gemini-flash-lite-latest") + "_kotera_ctx1";
+  const otherK2 = "sp_cache_r11_" + encodeURIComponent("/ep/km") + "_gemini_" +
+    encodeURIComponent("gemini-3.1-flash-lite") + "_kotera_ctx1";
+  delete store[gapKey];
+  store[liveK] = {
+    __format: "cue_v2", __revision: 11, __engine: "gemini",
+    __model: "gemini-flash-lite-latest", lines: {}
+  };
+  const kmLine = ["cue", "km", "30", "32", "Stan", "0", "ctxfp", "fpX"].join(SEP);
+  store[otherK2] = {
+    __format: "cue_v2", __revision: 11, __engine: "gemini",
+    __model: "gemini-3.1-flash-lite", lines: { [kmLine]: { trans: "訳K", orig: "Line K" } }
+  };
+  store.sp_gemini_runtime_v1 = baseRuntime(null);
+  store.sp_gemini_runtime_v1.activeModelId = "gemini-flash-lite-latest";
+  store.sp_diag_logs_v1 = {
+    logs: [
+      {
+        ts: T0 - 9000, stage: "cache-token", emitStage: "cache-token",
+        cacheToken: "gemini-flash-lite-latest", activeModelId: "gemini-flash-lite-latest"
+      },
+      // 表示側キーは 保存側と完全一致。なのに miss する ＝ 読んでいる桶が違いそう
+      ...[8000, 7000, 6000].map((back, i) => ({
+        ts: T0 - back, stage: "render", emitStage: "render", currentTime: 31 + i * 0.4,
+        shownCueIds: ["km"], translatedFlags: [false], resolveOutcomes: ["miss"],
+        keyParts: [["cue", "km", "30", "32", "Stan", "0", "ctxfp", "fpX"]]
+      }))
+    ]
+  };
+  const rKm = await capture();
+
+  await test("56. 三点比較: 完全一致だが別桶に居る訳を key_match / 非live 桶として分ける", () => {
+    const d = rKm.keyDiff.find((x) => x.cueId === "km");
+    assert.ok(d, "km が keyDiff に無い: " + JSON.stringify(rKm.keyDiff));
+    assert.strictEqual(d.dispSide, "present");
+    assert.strictEqual(d.matchesAnyStored, true);
+    assert.strictEqual(d.cause, "key_match", JSON.stringify(d));
+    assert.strictEqual(d.storedModel, "gemini-3.1-flash-lite");
+    assert.strictEqual(d.storedBucketIsLive, false, "live 桶以外を live と判定した");
+    assert.ok(d.storedBucketKey && d.storedBucketKey.indexOf("gemini-3.1-flash-lite") > 0, d.storedBucketKey);
+    assert.ok(rKm.keyDiffSummary.causeCounts.key_match >= 1, JSON.stringify(rKm.keyDiffSummary.causeCounts));
+    assert.ok(
+      rKm.notes.some((n) => String(n).indexOf("バケット選択側の問題") >= 0),
+      "桶選択側の note が消えた（非退化）: " + JSON.stringify(rKm.notes)
+    );
+  });
+
   console.log(`\n${passed} tests passed.`);
   process.exit(0);
 })().catch((e) => {

@@ -1535,16 +1535,25 @@ async function spgtCaptureSubtitleGap(opts) {
     res.notes.push("live 桶を特定できません（active も cache-token も無し）＝orphan 判定は不能");
   }
   const activeModelNow = bucketModelRef;
-  res.triage = targets.slice(0, 80).map((cueId) => {
+  /**
+   * 層名は keyDiff の絞り込みにも使う共有定数（文字列リテラルの打ち間違いで
+   * 「D 層を広げる」はずが効かない、という事故を防ぐ）。
+   */
+  const LAYER_SAVED_NOT_SHOWN = "D_保存済みで未描画";
+  const LAYER_ACCEPTED_NOT_SAVED = "C_受理したが未保存";
+  const LAYER_SENT_FAILED = "B_送信したが失敗";
+  const LAYER_NO_SEND_HISTORY = "A_送信履歴なし";
+  const TRIAGE_LIMIT = typeof o.triageLimit === "number" ? o.triageLimit : 80;
+  res.triage = targets.slice(0, TRIAGE_LIMIT).map((cueId) => {
     const inCache = cachedCueIds.has(cueId);
     const accepted = acceptedCueIds.has(cueId);
     const failed = failedCueIds.has(cueId) || partialMissing.has(cueId);
     const models = cueIdBuckets.get(cueId) || [];
     let layer;
-    if (inCache) layer = "D_保存済みで未描画";
-    else if (accepted) layer = "C_受理したが未保存";
-    else if (failed) layer = "B_送信したが失敗";
-    else layer = "A_送信履歴なし";
+    if (inCache) layer = LAYER_SAVED_NOT_SHOWN;
+    else if (accepted) layer = LAYER_ACCEPTED_NOT_SAVED;
+    else if (failed) layer = LAYER_SENT_FAILED;
+    else layer = LAYER_NO_SEND_HISTORY;
     return {
       cueId,
       inCache,
@@ -1676,13 +1685,25 @@ async function spgtCaptureSubtitleGap(opts) {
    * 長さ差ならキー構成そのものの違い（＝契約の食い違い）を意味する。
    */
   const stuckIdSet = new Set(stuck.map((s) => s.cueId));
-  res.keyDiff = res.triage
-    .filter((r) => r.inCache && stuckIdSet.has(r.cueId))
-    .slice(0, 6)
+  /**
+   * 従来は `r.inCache && stuck` のみ。そのため「stuck ではないが未描画（D 層）」の行は
+   * **一度も比較されていなかった**（実測 2026-11-28: TRIAGE 1 件に対し KEYDIFF.checked=0）。
+   * D 層へ広げ、さらに「対象件数」と「実際に比較できた件数」を分ける
+   * ＝ 0 件（差が無い）と 比較不能（表示側にキーが無い）を混同しないため。
+   */
+  const KEYDIFF_LIMIT = typeof o.keyDiffLimit === "number" ? o.keyDiffLimit : 8;
+  const keyDiffTargets = res.triage.filter(
+    (r) => r.inCache && (stuckIdSet.has(r.cueId) || r.layer === LAYER_SAVED_NOT_SHOWN)
+  );
+  res.keyDiffTargeted = keyDiffTargets.length;
+  res.keyDiffTruncated = keyDiffTargets.length > KEYDIFF_LIMIT;
+  res.keyDiff = keyDiffTargets
+    .slice(0, KEYDIFF_LIMIT)
     .map((r) => {
       const disp = cueTrace[r.cueId] ? cueTrace[r.cueId].lastKeyParts : null;
       const stored = partsByCue.get(r.cueId) || [];
       const dispStr = disp ? disp.join("\x1e") : null;
+      const dispSide = disp ? "present" : "absent";
       /**
        * 保存側は同一 cueId で複数 variantを持ち得る（ctx / style / 時刻の違い）。
        * 最も差の少ない variant と比べ、完全一致が1つでもあるなら
@@ -1744,13 +1765,34 @@ async function spgtCaptureSubtitleGap(opts) {
       } catch (_e) {
         /* 診断用の数値化。失敗しても判定は止めない */
       }
+      const matchesAnyStored = stored.some((v) => dispStr === v.parts.join("\x1e"));
+      /**
+       * 三点比較（①表示側のキー ②保存 lineKey ③どの桶か）を 1 語の原因に寄せる。
+       * ③の桶キーは partsByCue が保持済み（`v.key`）なので、
+       * 「訳はあるが別の桶にいた（桶の選び間違い）」と「キー形が違う」を分けられる。
+       */
+      let cause;
+      if (!disp) cause = "disp_absent";
+      else if (matchesAnyStored) cause = "key_match";
+      else if (!stored.length) cause = "no_stored_variant";
+      else if (!diffs.length) cause = "key_match";
+      else if (diffs.every((x) => x.i >= 6)) cause = "ctxfp_only";
+      else cause = "base_field_diff";
       return {
         cueId: r.cueId,
+        layer: r.layer || null,
+        /** 表示側にキーがあるか。absent は「比較できなかった」であって「差が無い」ではない */
+        dispSide,
+        compared: !!disp && stored.length > 0,
+        cause,
         displayKey: disp ? disp.join("|") : null,
         storedKey: s0 ? s0.join("|") : null,
         storedModel: best ? best.model : null,
+        storedBucketKey: best && best.bucketKey ? best.bucketKey : null,
+        /** 三点目の軸：その訳が「今読んでいる桶」に居るのか（居るなら描画側の問題） */
+        storedBucketIsLive: !!(activeModelNow && best && best.model === activeModelNow),
         /** 表示側キーと完全一致する保存キーが有るか（有るなら桶選択側の問題） */
-        matchesAnyStored: stored.some((v) => dispStr === v.parts.join("\x1e")),
+        matchesAnyStored,
         storedVariantCount: stored.length,
         priorOverlap,
         priorOrderConflict,
@@ -1764,7 +1806,15 @@ async function spgtCaptureSubtitleGap(opts) {
    * 動くと同じ行でも key が別物になり、保存済み訳が永久に引けなくなる。
    */
   res.keyDiffSummary = {
+    /** 絞り込みを通過した対象件数（＝比較を試みた総数） */
+    targeted: res.keyDiffTargeted,
+    /** 実際に比較できた（表示側にキーがあり保存 variant も在る）件数 */
+    compared: res.keyDiff.filter((d) => d.compared).length,
+    /** 表示側に keyParts が無く比較不能な件数（0 件と混同させないための主役） */
+    dispSideAbsent: res.keyDiff.filter((d) => d.dispSide === "absent").length,
+    truncated: res.keyDiffTruncated,
     checked: res.keyDiff.length,
+    causeCounts: res.keyDiff.reduce((m, d) => ((m[d.cause] = (m[d.cause] || 0) + 1), m), {}),
     exactMatch: res.keyDiff.filter((d) => d.matchesAnyStored).length,
     ctxfpOnly: res.keyDiff.filter(
       (d) => d.diffCount > 0 && d.diffIdx.length > 0 && d.diffIdx.every((x) => x.i >= 6)
@@ -1798,6 +1848,28 @@ async function spgtCaptureSubtitleGap(opts) {
   }
   if (res.keyDiffSummary.baseFieldDiff) {
     res.notes.push("cueId/start/end/speaker 等の基本フィールド差 " + res.keyDiffSummary.baseFieldDiff + " 件");
+  }
+  /**
+   * 盲区の可視化（主目的）: 「0 件」と「比較不能」を出力上で分ける。
+   * 従来は keyDiff が空だと notes にも何も出ず、比較が走ったのか不明だった。
+   */
+  if (res.keyDiffSummary.targeted > 0 && res.keyDiffSummary.compared === 0) {
+    res.notes.push(
+      "KEYDIFF: 対象 " + res.keyDiffSummary.targeted + " 件、うち**比較 0 件**" +
+      "＝表示側にキー（keyParts）が無く比較不能。render を通過していない cue か、" +
+      "content.js が古い（ページ再読込が必要）。訳の有無とは無関係"
+    );
+  } else if (res.keyDiffSummary.dispSideAbsent > 0) {
+    res.notes.push(
+      "KEYDIFF: 対象 " + res.keyDiffSummary.targeted + " 件のうち " + res.keyDiffSummary.dispSideAbsent +
+      " 件は表示側キーが無く比較不能（残り " + res.keyDiffSummary.compared + " 件は比較済み）"
+    );
+  }
+  if (res.keyDiffTruncated) {
+    res.notes.push(
+      "KEYDIFF: 対象 " + res.keyDiffTargeted + " 件のうち " + res.keyDiff.length +
+      " 件だけ比較（keyDiffLimit 既定 8。広げるなら { keyDiffLimit: N }）"
+    );
   }
 
   const mismatched = res.keyDiff.filter((d) => d.displayKey && d.storedKey && d.diffCount > 0);
