@@ -220,14 +220,34 @@ test("8. 実測パターン（スライディング窓: 1 件落ち 1 件入り�
   assert.strictEqual(content.resolveStoredTranslation(slid, STYLE), "スライド復旧訳", "resolve が別名を引けない");
 });
 
-test("9. 重複率が低い（半分しか合わない）別文脈は依然として拒否する", () => {
+/**
+ * C 案（2026-11-29 実装）で「following 完全一致 + prior 重複 0.5」は**受理側**へ移った
+ * （実測⑮で 7 件中 6 件がこの形＝prior 窓が進んで先頭 cue が入れ替わった同じ行）。
+ * よって本ケースの主張は次の 2 境界に置き換える（受理側の検証は #11 で行う）。
+ *   ① following が違うなら重複 0.5 は従来どおり拒否
+ *   ② 重複 0.25 は following 一致でも拒否（0.5 未満は緩めない）
+ */
+test("9. following 違いは重複 0.5 で拒否／重複 0.25 は following 一致でも拒否", () => {
   fresh();
   const T = "778899001122334455667788";
   const stored = mkItem(`ctxp1:${T}:A:prior|B:prior|C:prior|D:prior|E:following`);
   content.storeTranslationResult(stored, "守りたい訳", STYLE);
-  const far = mkItem(`ctxp1:${T}:Q:prior|R:prior|C:prior|D:prior|E:following`);
-  assert.strictEqual(content.isFingerprintWindowDrift(stored.contextFingerprint, far.contextFingerprint), false, "重複 2/4 を受理した");
-  assert.strictEqual(content.resolveStoredTranslation(far, STYLE), null, "別文脈の訳を流用した");
+  // ① following が不一致（Z vs E）＝接頭辞ですら無い → 重複 0.5 でも拒否
+  const followDiff = mkItem(`ctxp1:${T}:Q:prior|R:prior|C:prior|D:prior|Z:following`);
+  assert.strictEqual(
+    content.isFingerprintWindowDrift(stored.contextFingerprint, followDiff.contextFingerprint),
+    false,
+    "following 違いの重複 0.5 を受理した"
+  );
+  assert.strictEqual(content.resolveStoredTranslation(followDiff, STYLE), null, "following 違いへ訳を流用した");
+  // ② following は一致するが prior 重複 1/4（0.25 < 0.5）→ 拒否
+  const veryFar = mkItem(`ctxp1:${T}:Q:prior|R:prior|S:prior|D:prior|E:following`);
+  assert.strictEqual(
+    content.isFingerprintWindowDrift(stored.contextFingerprint, veryFar.contextFingerprint),
+    false,
+    "重複 1/4 を受理した"
+  );
+  assert.strictEqual(content.resolveStoredTranslation(veryFar, STYLE), null, "重複 1/4 へ訳を流用した");
 });
 
 test("10. following が増えるだけ（表示側が広い）は従来どおり許す", () => {
@@ -236,5 +256,119 @@ test("10. following が増えるだけ（表示側が広い）は従来どおり
     content.isFingerprintWindowDrift(`ctxp1:${T}:A:prior`, `ctxp1:${T}:A:prior|E:following`), true
   );
 });
+/* ============================================================
+ * C 案（following 完全一致のときだけ prior 0.5 を受理）の境界検証
+ * 実測⑮（2026-11-29・rd6zxu The Jeffersons）の実データを使用する。
+ * ========================================================== */
+const T15 = "393559462437591370493536039346";
+const PRIOR_STORED = [
+  "3528624045284339213365199955",
+  "52843392137890277983750701732",
+  "39140869792823750551183942978",
+  "282375055139355946242206333464",
+];
+const PRIOR_DISPLAY = [
+  "6241529663528624041181254725",
+  "3528624045284339213365199955",
+  "52843392137890277983750701732",
+];
+const FOLLOW_15 = [
+  "375913704924768403463669061695",
+  "24768403463765055574206525638",
+  "376505557441807481664140588366",
+  "41807481664098858862370490518",
+];
+function fp15(prior, following, target, plan) {
+  const rows = prior.map((x) => `${x}:prior`).concat(following.map((x) => `${x}:following`));
+  return `${plan || "ctxp1"}:${target || T15}:${rows.join("|")}`;
+}
+function mkCue(fp, cueId) {
+  return {
+    ...mkItem(fp),
+    cueId: cueId || T15,
+    start: 38.49494444444444,
+    end: 40.597944444444444,
+  };
+}
+
+test("11. 実測⑮の形（following 完全一致＋prior 重複 0.5）を C 案で受理し別名解決する", () => {
+  fresh();
+  const storedFp = fp15(PRIOR_STORED, FOLLOW_15);
+  const dispFp = fp15(PRIOR_DISPLAY, FOLLOW_15);
+  // 前提: ⑮の実データどおり 共通 prior は 2 / denom 4 = 0.5（従来閾値 0.6 では落ちる）
+  assert.strictEqual(content.isFingerprintWindowDrift(storedFp, dispFp), true, "⑮実データを拒否した");
+  const stored = mkCue(storedFp);
+  content.storeTranslationResult(stored, "ドノヴァン家の古家を買ったぞ。", STYLE);
+  const disp = mkCue(dispFp);
+  assert.ok(
+    !content._getState().translatedCueMap.has(content.buildTranslationLookupKey(disp, STYLE)),
+    "前提: ctxfp 付きキーは未保存のはず"
+  );
+  assert.strictEqual(content.hasStoredTranslation(disp, STYLE), true, "別名が効かず未訳扱い");
+  assert.strictEqual(
+    content.resolveStoredTranslation(disp, STYLE),
+    "ドノヴァン家の古家を買ったぞ。",
+    "resolve が別名を引けない"
+  );
+  assert.strictEqual(content.displayResolveSourceForItem(disp, STYLE), "cueMap-alias");
+});
+
+test("12. following が保存側の接頭辞で**完全一致でない**場合は prior 0.5 を依然として拒否する", () => {
+  fresh();
+  const T = "778899001122334455667788";
+  const stored = mkItem(`ctxp1:${T}:A:prior|B:prior|C:prior|D:prior|E:following`);
+  content.storeTranslationResult(stored, "守りたい訳", STYLE);
+  // 表示側 following は [E,F]（保存側 [E] は接頭辞＝gate4 は通るが同値ではない）
+  const wider = mkItem(`ctxp1:${T}:C:prior|D:prior|Q:prior|R:prior|E:following|F:following`);
+  assert.strictEqual(
+    content.isFingerprintWindowDrift(stored.contextFingerprint, wider.contextFingerprint),
+    false,
+    "following 非同値（0.5）を受理した"
+  );
+  assert.strictEqual(content.resolveStoredTranslation(wider, STYLE), null, "following 非同値へ訳を流用した");
+});
+
+test("13. prior 完全一致でも following が違えば拒否する（⑮の残り 1 件＝driftBlockedByFollowing）", () => {
+  const T = "778899001122334455667788";
+  const s = `ctxp1:${T}:A:prior|B:prior|C:prior|D:prior|E:following`;
+  const d = `ctxp1:${T}:A:prior|B:prior|C:prior|D:prior|Z:following`;
+  assert.strictEqual(content.isFingerprintWindowDrift(s, d), false, "following 違いを受理した");
+  // 保存側がより未来を見ている場合（縮約）も従来どおり拒否
+  const d2 = `ctxp1:${T}:A:prior|B:prior|C:prior|D:prior`;
+  assert.strictEqual(content.isFingerprintWindowDrift(s.replace(`E:following`, `E:following|F:following`), d2), false, "following 縮約を受理した");
+});
+
+test("14. prior 共通部分の順序矛盾は following 同値でも拒否する", () => {
+  const T = "778899001122334455667788";
+  const s = `ctxp1:${T}:A:prior|B:prior|C:prior|D:prior|E:following`;
+  const d = `ctxp1:${T}:B:prior|A:prior|C:prior|X:prior|E:following`;
+  // 共通 3/4 = 0.75（閾値は通る）だが A/B の並びが逆 → 別文脈として拒否
+  assert.strictEqual(content.isFingerprintWindowDrift(s, d), false, "順序矛盾を受理した");
+});
+
+test("15. ⑮実データでも planRev / target 違いと ctxp 以外は拒否する", () => {
+  const storedFp = fp15(PRIOR_STORED, FOLLOW_15);
+  const dispFp = fp15(PRIOR_DISPLAY, FOLLOW_15);
+  assert.strictEqual(content.isFingerprintWindowDrift(storedFp, dispFp), true, "前提が崩れた");
+  assert.strictEqual(
+    content.isFingerprintWindowDrift(storedFp, fp15(PRIOR_DISPLAY, FOLLOW_15, null, "ctxp2")),
+    false,
+    "planRev 違いを受理した"
+  );
+  assert.strictEqual(
+    content.isFingerprintWindowDrift(storedFp, fp15(PRIOR_DISPLAY, FOLLOW_15, "99999")),
+    false,
+    "target 違いを受理した"
+  );
+  assert.strictEqual(content.isFingerprintWindowDrift("fp-a", "fp-b"), false, "ctxp 形式以外を受理した");
+  // following が両側空（future 窓なし）は 0.5 へ緩めない＝従来閾値 0.6 のまま
+  const T = "778899001122334455667788";
+  assert.strictEqual(
+    content.isFingerprintWindowDrift(`ctxp1:${T}:A:prior|B:prior|C:prior|D:prior`, `ctxp1:${T}:C:prior|D:prior|Q:prior|R:prior`),
+    false,
+    "following 空で 0.5 を受理した"
+  );
+});
+
 console.log(`\n${passed} tests passed.`);
 process.exit(0);

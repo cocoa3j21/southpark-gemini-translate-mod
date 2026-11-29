@@ -1852,13 +1852,23 @@ async function spDiagContentLog(stage, data = {}) {
    */
   const CTX_PRIOR_OVERLAP_MIN = 0.6;
 
-  function priorDriftOk(a, b) {
+  /**
+   * 実測⑮（2026-11-29）で、**following が完全一致する窓ズレ**に限り prior 重複 0.5 が
+   * 6/7 件で出現した（prior 窓が 1 進み、先頭 cue が入れ替わる形）。この場合、prior は
+   * 入れ替わっても「同じ未来文脈を見る同じ行」である保証が following 側にあるため、
+   * **following 完全一致のときだけ** 0.5 を受理する（C 案）。
+   * それ以外（following が保存側の prefix まで／不一致）は従来どおり 0.6 を要求する。
+   */
+  const CTX_PRIOR_OVERLAP_MIN_FOLLOWING_EQUAL = 0.5;
+
+  function priorDriftOk(a, b, minOverlap) {
+    const need = typeof minOverlap === "number" ? minOverlap : CTX_PRIOR_OVERLAP_MIN;
     if (isCtxListPrefixOf(a, b) || isCtxListSuffixOf(a, b)) return true;
     if (isCtxListPrefixOf(b, a) || isCtxListSuffixOf(b, a)) return true;
     const denom = Math.max(a.length, b.length);
     if (denom === 0) return true;
     const common = a.filter((x) => b.includes(x));
-    if (common.length / denom < CTX_PRIOR_OVERLAP_MIN) return false;
+    if (common.length / denom < need) return false;
     // 共通要素の並び順が両者で一致していること（矛盾すれば別文脈）
     const ca = a.filter((x) => b.includes(x));
     const cb = b.filter((x) => a.includes(x));
@@ -1872,7 +1882,14 @@ async function spDiagContentLog(stage, data = {}) {
     if (a.plan !== b.plan) return false;
     if (a.target !== b.target) return false;
     if (!isCtxListPrefixOf(a.following, b.following)) return false;
-    return priorDriftOk(a.prior, b.prior);
+    // C 案: following が完全一致する場合だけ prior 閾値を 0.5 に緩める
+    const followingEqual =
+      a.following.length > 0 && a.following.join(",") === b.following.join(",");
+    return priorDriftOk(
+      a.prior,
+      b.prior,
+      followingEqual ? CTX_PRIOR_OVERLAP_MIN_FOLLOWING_EQUAL : CTX_PRIOR_OVERLAP_MIN
+    );
   }
 
   /**
