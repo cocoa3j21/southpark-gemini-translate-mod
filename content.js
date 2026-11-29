@@ -738,6 +738,12 @@ async function spDiagContentLog(stage, data = {}) {
   // 案I: 先読み窓を 120→240 秒へ拡大。窓外の遠い未来 cue は
   // urgent/future 候補に積まず（futureBeyondWindow）、キュー肥大と無駄送信を防ぐ。
   const PREFETCH_AHEAD_SEC = 240;
+  /**
+   * 先読み poll の間隔（`prefetch_poll_enabled` が true のときだけ走る）。
+   * 窓が 240 秒あるので 3 秒は過剰（SW 起床・走査頻度・ログ圧に対して割に合わない）。
+   * 10 秒でも体感差は小さいため引き上げる。既定は OFF のまま（既存ユーザー動作不変）。
+   */
+  const PREFETCH_POLL_MS = 10000;
 
   function batchMaxRetriesForError(err) {
     const st = err && err.status;
@@ -2529,7 +2535,7 @@ async function spDiagContentLog(stage, data = {}) {
       prefetchPollTimer = null;
     }
     if (!video || userSettings.prefetch_poll_enabled !== true) return;
-    prefetchPollTimer = setInterval(() => triggerPrefetch(video), 3000);
+    prefetchPollTimer = setInterval(() => triggerPrefetch(video), PREFETCH_POLL_MS);
     if (prefetchPollTimer && typeof prefetchPollTimer.unref === "function") {
       prefetchPollTimer.unref();
     }
