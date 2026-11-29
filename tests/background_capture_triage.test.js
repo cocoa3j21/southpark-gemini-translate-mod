@@ -302,11 +302,12 @@ function baseRuntime(halt) {
 
   test("18. reportText: 1 回の出力で全部揃う", () => {
     assert.strictEqual(typeof r6.reportText, "string", "reportText が無い");
-    for (const key of ["HEADLINE", "NOTES", "DELAY", "SENDS", "RUNTIME", "BUCKETS", "STORAGE", "REBIND", "KEYDIFF", "LOAD", "TRIAGE"]) {
+    // DIAG はログ窓の妥当性（content 無言停止の判別）用に追加したセクション（12 行に増えた）
+    for (const key of ["HEADLINE", "NOTES", "DIAG", "DELAY", "SENDS", "RUNTIME", "BUCKETS", "STORAGE", "REBIND", "KEYDIFF", "LOAD", "TRIAGE"]) {
       assert.ok(r6.reportText.indexOf(key) >= 0, key + " が無い");
     }
     assert.ok(r6.reportText.indexOf("lagP50=") >= 0, "headline 本文が無い");
-    assert.strictEqual(r6.reportText.split("\n").length, 11, "行数が想定と違う");
+    assert.strictEqual(r6.reportText.split("\n").length, 12, "行数が想定と違う");
   });
 
   // ---- ケース7: rebind による別桶化（D 層の実原因候補） ----
@@ -1296,7 +1297,89 @@ function baseRuntime(halt) {
   });
 
 
+  // ---- capture 自己診断（ログ窓の妥当性）----
+  store.sp_diag = true;
+  store.sp_diag_logs_v1 = {
+    logs: [
+      { ts: Date.now() - 3000, stage: "model-exclude-summary", emitStage: "model-exclude-summary", detail: "x" },
+      { ts: Date.now() - 2000, stage: "models_cooling", emitStage: "models_cooling", detail: "y" }
+    ]
+  };
+  const rFrag = await capture();
+  store.sp_diag_logs_v1 = {
+    logs: [
+      {
+        ts: Date.now() - 400000, stage: "render", emitStage: "render", currentTime: 1,
+        shownCueIds: ["old"], translatedFlags: [true], resolveOutcomes: ["hit"],
+        keyParts: [["cue", "old", "1", "2", "", "0"]]
+      }
+    ]
+  };
+  const rStale = await capture();
+  store.sp_diag_logs_v1 = {
+    logs: [
+      {
+        ts: Date.now() - 2000, stage: "render", emitStage: "render", currentTime: 5,
+        shownCueIds: ["now"], translatedFlags: [true], resolveOutcomes: ["hit"],
+        keyParts: [["cue", "now", "5", "6", "", "0"]]
+      },
+      { ts: Date.now() - 1000, stage: "batch-send", emitStage: "batch-send", cueCount: 3 },
+      { ts: Date.now() - 900, stage: "cache-token", emitStage: "cache-token", cacheToken: "gemini-3.1-flash-lite" }
+    ]
+  };
+  const rGood = await capture();
+  store.sp_diag_logs_v1 = {
+    logs: [
+      { ts: Date.now() - 1500, stage: "batch-send", emitStage: "batch-send", cueCount: 4 },
+      { ts: Date.now() - 1200, stage: "cache-token", emitStage: "cache-token", cacheToken: "gemini-3.1-flash-lite" }
+    ]
+  };
+  const rShort = await capture();
+  store.sp_diag = false;
+  const rOff = await capture();
+  store.sp_diag = true;
+
+  await test("62. content 系のログが全て無い窓は content_silent として警告する", () => {
+    const f = rFrag.diagFreshness;
+    assert.ok(f, "diagFreshness が無い");
+    assert.strictEqual(f.suspect, "content_silent", JSON.stringify(f));
+    assert.deepStrictEqual(f.contentStagesPresent, []);
+    assert.strictEqual(f.contentStagesMissing.length, 4, JSON.stringify(f.contentStagesMissing));
+    assert.strictEqual(f.renderEntries, 0);
+    assert.ok(f.logCount >= 2, "SW 側のログが見えていない: " + f.logCount);
+    assert.ok(
+      rFrag.notes.some((n) => String(n).indexOf("拡張再読込後にページを reload") >= 0),
+      JSON.stringify(rFrag.notes)
+    );
+    const line = rFrag.reportText.split("\n").find((l) => l.indexOf("DIAG") === 0) || "";
+    assert.ok(line.indexOf("content_silent") >= 0, line.slice(0, 180));
+  });
+
+  await test("63. render が 120 秒より古い窓は render_stale", () => {
+    assert.strictEqual(rStale.diagFreshness.suspect, "render_stale", JSON.stringify(rStale.diagFreshness));
+    assert.ok(rStale.diagFreshness.lastRenderAgeSec > 120, String(rStale.diagFreshness.lastRenderAgeSec));
+    assert.deepStrictEqual(rStale.diagFreshness.contentStagesPresent, ["render"]);
+    assert.ok(
+      rStale.notes.some((n) => String(n).indexOf("字幕が出ている瞬間に capture") >= 0),
+      JSON.stringify(rStale.notes)
+    );
+  });
+
+  await test("64. 正常な窓では suspect=null。sp_diag OFF なら diag_off", () => {
+    assert.strictEqual(rGood.diagFreshness.suspect, null, JSON.stringify(rGood.diagFreshness));
+    assert.ok(rGood.diagFreshness.contentStagesPresent.length >= 3, JSON.stringify(rGood.diagFreshness));
+    assert.strictEqual(rGood.diagFreshness.newestAgeSec, 1, String(rGood.diagFreshness.newestAgeSec));
+    assert.strictEqual(rOff.diagFreshness.suspect, "diag_off", JSON.stringify(rOff.diagFreshness));
+    assert.strictEqual(rOff.diagFreshness.diagEnabled, false);
+    /** render だけ無く、content 系が他の stage で立っている短窓 → log_window_short */
+    assert.strictEqual(rShort.diagFreshness.suspect, "log_window_short", JSON.stringify(rShort.diagFreshness));
+    assert.deepStrictEqual(rShort.diagFreshness.contentStagesPresent, ["batch-send", "cache-token"]);
+    assert.strictEqual(rShort.diagFreshness.renderEntries, 0);
+  });
+
   console.log(`\n${passed} tests passed.`);
+
+
   process.exit(0);
 })().catch((e) => {
   console.error(e);

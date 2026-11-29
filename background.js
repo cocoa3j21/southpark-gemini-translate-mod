@@ -897,6 +897,52 @@ async function spgtCaptureSubtitleGap(opts) {
     res.notes.push("emitStage 無しログが " + legacyUntagged + " 件＝拡張の再読込前の採取です（stage 名が payload に汚染されている可能性）");
   }
   res.stageCounts = Object.keys(byStage).sort().reduce((m, k) => ((m[k] = byStage[k].length), m), {});
+  /**
+   * 「ログが無い」を切り分ける自己診断。
+   * 実測 2026-11-29: 字幕は出ているのに renderTail / cache-token / batch-send が空の採取が起きた。
+   * `spDiagContentLog` は catch を握り潰す（`content.js:46-48`）ため、拡張再読込後にページを
+   * reload していない**孤立 content script は全 diag を無言で停止**する。次採取で判別できるようにする。
+   */
+  const CONTENT_STAGES = ["render", "batch-send", "batch-accept", "cache-token"];
+  const nowMs = Date.now();
+  const newestTs = logs.length ? Number(logs[logs.length - 1].ts) || 0 : 0;
+  const renderLogs = byStage.render || [];
+  res.diagFreshness = {
+    logCount: logs.length,
+    newestAgeSec: newestTs ? Math.max(0, Math.round((nowMs - newestTs) / 1000)) : null,
+    diagEnabled: res.diagEnabled === true,
+    contentStagesPresent: CONTENT_STAGES.filter((s) => (byStage[s] || []).length > 0),
+    contentStagesMissing: CONTENT_STAGES.filter((s) => !((byStage[s] || []).length > 0)),
+    renderEntries: renderLogs.length,
+    lastRenderAgeSec: renderLogs.length
+      ? Math.max(0, Math.round((nowMs - (Number(renderLogs[renderLogs.length - 1].ts) || 0)) / 1000))
+      : null,
+    suspect: null
+  };
+  if (!res.diagEnabled) {
+    res.diagFreshness.suspect = "diag_off";
+  } else if (!logs.length) {
+    res.diagFreshness.suspect = "no_logs";
+    res.notes.push("ログ 0 件＝diag を ON にした直後か間引き／初期化直後。動画を 30 秒以上再生してから再採取してください");
+  } else if (!res.diagFreshness.contentStagesPresent.length) {
+    res.diagFreshness.suspect = "content_silent";
+    res.notes.push(
+      "ページ側 content のログが 1 件も無い（render / batch-send / batch-accept / cache-token すべて不在）" +
+      "＝**拡張再読込後にページを reload していない**可能性が高い（孤立 content script は storage 書き込みで" +
+      " 'Extension context invalidated' を受けて無言停止する）。動画タブを F5 → 字幕が出てから再採取。" +
+      "判定は page コンソールで `__spDebugCueCache()` を叩く（例外が出れば確定）"
+    );
+  } else if (res.diagFreshness.lastRenderAgeSec !== null && res.diagFreshness.lastRenderAgeSec > 120) {
+    res.diagFreshness.suspect = "render_stale";
+    res.notes.push(
+      "最後の render から " + res.diagFreshness.lastRenderAgeSec + " 秒経過＝採取窓に描画が入っていない。" +
+      "字幕が出ている瞬間に capture を実行する（renderTail はログ末尾の数件だけ）"
+    );
+  } else if (logs.length <= 60 && !renderLogs.length) {
+    /** render の証拠が無い短窓だけ疑う（間引き直後など）。normal な短窓では警告しない */
+    res.diagFreshness.suspect = "log_window_short";
+    res.notes.push("ログ " + logs.length + " 件と短く render も無い（間引き直後の可能性）。動画を 30 秒以上再生してから再採取");
+  }
 
   const idsOf = (e, f) => (e && Array.isArray(e[f]) ? e[f].filter(Boolean) : []);
   const acceptedCueIds = new Set((byStage["batch-accept"] || []).flatMap((e) => idsOf(e, "cueIds")));
@@ -2102,6 +2148,7 @@ async function spgtCaptureSubtitleGap(opts) {
   res.reportText = [
     "HEADLINE  " + res.headline,
     "NOTES     " + (res.notes.length ? res.notes.join(" | ") : "(なし)"),
+    "DIAG      " + JSON.stringify(res.diagFreshness),
     "DELAY     " + JSON.stringify({
       metric: res.delay ? res.delay.metric : null,
       lagMs: res.delay ? res.delay.lagMs : null,
