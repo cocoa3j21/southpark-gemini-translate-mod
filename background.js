@@ -1858,6 +1858,28 @@ async function spgtCaptureSubtitleGap(opts) {
         .map((k) => k + "=" + res.cacheSaveSkipped.reasons[k])
         .join(" / ")
     );
+    /** cache_key_moved は新 code では発生しない（旧桶へ書いて救う）。出たら content.js 未更新の確定証拠 */
+    if (res.cacheSaveSkipped.reasons.cache_key_moved) {
+      res.notes.push(
+        "cache_key_moved が観測された＝**content.js が本修正前**（ページ reload / 拡張再読込が必要）。" +
+        "この経路は受理済みの訳を捨てています（実測 613 行）"
+      );
+    }
+  }
+  /** 救済側の計数（cache_key_moved が 0 になったことをここで確認する） */
+  const saveRecovers = byStage["cache-save-recovered"] || [];
+  res.cacheSaveRecovered = {
+    events: saveRecovers.length,
+    pre: saveRecovers.filter((e) => e.phase === "pre").length,
+    post: saveRecovers.filter((e) => e.phase === "post").length,
+    savedEntries: saveRecovers.reduce((n, e) => n + (e.entries || 0), 0),
+    last: saveRecovers.slice(-2)
+  };
+  if (saveRecovers.length) {
+    res.notes.push(
+      "桶の移動時に旧桶へ保存して救済: " + saveRecovers.length + " 回 / " +
+      res.cacheSaveRecovered.savedEntries + " 行（この経路で訳は失われていない）"
+    );
   }
   if (res.cueIdInMultiBuckets > 0) {
     const top = res.cacheEpisodes.filter((e) => e.dupedCues > 0).slice(0, 3);

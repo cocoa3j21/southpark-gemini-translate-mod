@@ -3153,6 +3153,34 @@ async function spDiagContentLog(stage, data = {}) {
     return out;
   }
 
+  /**
+   * 保存を続けてよいか（**model / cacheKey の移動は許容**するのが要点）。
+   * 実測 2026-11-29: 従来は cacheKey 移動だけで中止し、受理済み 613 行を無言破棄していた。
+   * 訳は send-time の桶に属するので、その桶へ書けば失わない。別動画・別設定だけ止める。
+   */
+  function isSameSaveContext(cur, ctx) {
+    return !!cur &&
+      !cur.cancelled &&
+      cur.id === ctx.sessionId &&
+      cur.path === ctx.path &&
+      cur.engine === ctx.engine &&
+      cur.style === ctx.style &&
+      cur.revision === ctx.revision &&
+      (ctx.videoId == null || cur.videoId == null || cur.videoId === ctx.videoId);
+  }
+
+  /** 中止した理由を 1 語で（unknown を出さず優先順で確定させる） */
+  function saveAbortReason(cur, ctx) {
+    if (!cur) return "no_session";
+    if (cur.cancelled || cur.id !== ctx.sessionId) return "session_replaced";
+    if (cur.path !== ctx.path) return "path_changed";
+    if (ctx.videoId != null && cur.videoId != null && cur.videoId !== ctx.videoId) return "video_changed";
+    if (cur.engine !== ctx.engine) return "engine_changed";
+    if (cur.revision !== ctx.revision) return "revision_changed";
+    if (cur.style !== ctx.style) return "style_changed";
+    return "model_or_key_moved_only";
+  }
+
   function scheduleSaveEpisodeCache(session) {
     if (!session || !isSessionActive(session)) return;
     if (saveCacheTimer) clearTimeout(saveCacheTimer);
@@ -3164,41 +3192,31 @@ async function spDiagContentLog(stage, data = {}) {
       engine: session.engine,
       model: session.model,
       style: session.style,
-      path: session.path
+      path: session.path,
+      /** 同一 path でも動画が差し替わったケースを捕まえるために保持する */
+      videoId: session.videoId || null
     };
 
     saveCacheTimer = setTimeout(async () => {
       const hasEntries = translatedCueMap.size > 0;
       if (!isContextValid() || !hasEntries) return;
-      if (
-        !currentSession ||
-        currentSession.id !== saveCtx.sessionId ||
-        currentSession.cacheKey !== saveCtx.cacheKey ||
-        currentSession.model !== saveCtx.model ||
-        currentSession.revision !== saveCtx.revision ||
-        currentSession.style !== saveCtx.style
-      ) {
+      /**
+       * 保存を中止するのは「別動画・別設定」のときだけ。
+       * 実測 2026-11-29: モデル切替で cacheKey だけ動いた窓で **受理済み 613 行を無言で捨てていた**
+       * （reason=cache_key_moved）。訳は send-time の桶に属するので、その桶へ書けば失わない。
+       * path / engine / style / revision / video / session が同一のときだけ続行する。
+       */
+      if (!isSameSaveContext(currentSession, saveCtx)) {
         /**
          * 受理済みの訳が「メモリにのみ存在しストレージに載らない」経路。
          * 従来は無言 return で、`D_保存済みで未描画` / `C_受理したが未保存` の区別が
          * 観測できなかった（レビュー 2026-11-28 派生バグ）。stage=pre で識別する。
          */
-        const staleReason = !currentSession
-          ? "no_session"
-          : currentSession.id !== saveCtx.sessionId
-            ? "session_replaced"
-            : currentSession.cacheKey !== saveCtx.cacheKey
-              ? "cache_key_moved"
-              : currentSession.model !== saveCtx.model
-                ? "model_changed"
-                : currentSession.revision !== saveCtx.revision
-                  ? "revision_changed"
-                  : "style_changed";
         if (diagOn()) {
           spDiagContentEmit("cache-save-skipped-stale-session", {
             /** payload に stage を入れると log.stage を汚染するため phase にする */
             phase: "pre",
-            reason: staleReason,
+            reason: saveAbortReason(currentSession, saveCtx),
             key: clipDiag(String(saveCtx.cacheKey || "")),
             liveKey: clipDiag(String((currentSession && currentSession.cacheKey) || "")),
             droppedEntries: translatedCueMap.size
@@ -3206,33 +3224,56 @@ async function spDiagContentLog(stage, data = {}) {
         }
         return;
       }
-      const sessionForSave = currentSession;
+      if (currentSession.cacheKey !== saveCtx.cacheKey || currentSession.model !== saveCtx.model) {
+        /** 旧桶へ書いて失わずに済んだ、という事実を counted な diag で残す */
+        if (diagOn()) {
+          spDiagContentEmit("cache-save-recovered", {
+            phase: "pre",
+            key: clipDiag(String(saveCtx.cacheKey || "")),
+            liveKey: clipDiag(String(currentSession.cacheKey || "")),
+            saveModel: saveCtx.model || null,
+            liveModel: currentSession.model || null,
+            entries: translatedCueMap.size
+          });
+        }
+      }
+      /** 桶キーと payload のメタを一致させるため、**送信時の値（saveCtx）**で書く */
+      const sessionForSave = saveCtx;
       try {
         const key = saveCtx.cacheKey;
         const existingData = await chrome.storage.local.get(key);
-        if (
-          !currentSession ||
-          currentSession.id !== saveCtx.sessionId ||
-          currentSession.cacheKey !== saveCtx.cacheKey ||
-          currentSession.model !== saveCtx.model
-        ) {
-          /** get() を待っている間にセッションが進んだ。同じく無言 drop → stage=post で可視化 */
+        /**
+         * get() を待っている間にもセッションは進み得る。ただし pre と同じく
+         * **cacheKey / model の移動だけでは中止しない**（旧桶へそのまま書く）。
+         * 別動画・別設定になった場合はやはり書かない。
+         */
+        /**
+         * get() を待っている間にもセッションは進み得る。ただし pre と同じく
+         * **cacheKey / model の移動だけでは中止しない**（旧桶へそのまま書く）。
+         */
+        if (!isSameSaveContext(currentSession, saveCtx)) {
           if (diagOn()) {
             spDiagContentEmit("cache-save-skipped-stale-session", {
               phase: "post",
-              reason: !currentSession
-                ? "no_session"
-                : currentSession.id !== saveCtx.sessionId
-                  ? "session_replaced"
-                  : currentSession.cacheKey !== saveCtx.cacheKey
-                    ? "cache_key_moved"
-                    : "model_changed",
+              reason: saveAbortReason(currentSession, saveCtx),
               key: clipDiag(String(key || "")),
               liveKey: clipDiag(String((currentSession && currentSession.cacheKey) || "")),
               droppedEntries: translatedCueMap.size
             });
           }
           return;
+        }
+        if (currentSession.cacheKey !== saveCtx.cacheKey || currentSession.model !== saveCtx.model) {
+          if (diagOn()) {
+            spDiagContentEmit("cache-save-recovered", {
+              phase: "post",
+              key: clipDiag(String(key || "")),
+              liveKey: clipDiag(String(currentSession.cacheKey || "")),
+              saveModel: saveCtx.model || null,
+              liveModel: currentSession.model || null,
+              entries: translatedCueMap.size
+            });
+          }
         }
 
         const existing = (existingData && existingData[key] && typeof existingData[key] === "object")

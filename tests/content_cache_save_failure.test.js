@@ -9,6 +9,8 @@ const SEP = "\x1e";
 const store = {};
 global.chrome = {
   runtime: {
+    // isContextValid() は chrome.runtime.id を見るので、保存経路のテストには必須
+    id: "t",
     onInstalled: { addListener: () => {} },
     onMessage: { addListener: () => {} },
     sendMessage: async () => ({})
@@ -126,7 +128,96 @@ function fresh() {
     assert.ok(hit[0].key.indexOf("sp_cache_r11") >= 0, "key が記録されていない");
   });
 
-  await test("6. capture が保存失敗を notes に出し、整理手順へ誘導する", async () => {
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // 実測 2026-11-29: モデル切替で cacheKey だけ動いた窓で受理済み 613 行を無言破棄していた。
+  // 修正後は「送信時の桶」へ書き、別動画・別設定だけが中止になる。
+  function setupForSave() {
+    fresh();
+    const session = content.switchEpisodeSession("/ep/moved", "kotera");
+    // 再生中は videoId が付いている（＝unknown ではなく実値）という前提にする
+    session.videoId = "vid-before";
+    content._setState({ currentSession: session, isCacheLoaded: true });
+    content.storeTranslationResult(
+      { cueId: "q1", text: "Hello there", speaker: null, multiSpeaker: false, start: 10, end: 12 },
+      "こんにちは", "kotera"
+    );
+    content.storeTranslationResult(
+      { cueId: "q2", text: "General", speaker: "Stan", multiSpeaker: false, start: 20, end: 22 },
+      "将軍", "kotera"
+    );
+    return session;
+  }
+
+  await test("6. cacheKey / model だけの移動は旧桶へ保存する（613 行の非保存を救う）", async () => {
+    const session = setupForSave();
+    const k1 = session.cacheKey;
+    const m1 = session.model;
+    assert.ok(k1 && m1, "session.cacheKey / model が無い");
+    content.scheduleSaveEpisodeCache(session);
+    // デバウンス待ちの間に rebind を模擬（同一 path/engine/style/rev、model と桶キーだけ動く）
+    const m2 = "gemini-3.5-flash-lite";
+    session.model = m2;
+    session.cacheKey = k1.replace(encodeURIComponent(m1), encodeURIComponent(m2));
+    await wait(1250);
+
+    const written = store[k1];
+    assert.ok(written, "送信時の桶に保存されていない（旧バグで 613 行消失と同じ経路）: keys=" + Object.keys(store).join(","));
+    assert.strictEqual(written.__format, "cue_v2");
+    assert.strictEqual(written.__model, m1, "桶キーと payload のモデルが食い違う（key/payload 不一致）");
+    const lines = Object.keys(written.lines || {});
+    assert.ok(lines.some((k) => k.split(SEP)[1] === "q1"), "q1 の訳が消えている: " + lines.length);
+    assert.ok(lines.some((k) => k.split(SEP)[1] === "q2"), "q2 の訳が消えている");
+    // 送信後の新桶には書かない（＝重複桶を増やさない）
+    assert.strictEqual(store[session.cacheKey], undefined, " live 桶にも wrote している");
+
+    const logs = (store.sp_diag_logs_v1 && store.sp_diag_logs_v1.logs) || [];
+    const rec = logs.filter((e) => e.emitStage === "cache-save-recovered");
+    assert.ok(rec.length >= 1, "cache-save-recovered が出ていない: " + JSON.stringify(logs.map((e) => e.emitStage)));
+    assert.strictEqual(rec[0].saveModel, m1);
+    assert.strictEqual(rec[0].liveModel, m2);
+    assert.ok(rec[0].entries >= 1, "entries が無い");
+    const skipped = logs.filter((e) => e.emitStage === "cache-save-skipped-stale-session");
+    assert.strictEqual(skipped.length, 0, "中止が出ている（救済されていない）: " + JSON.stringify(skipped));
+  });
+
+  await test("7. 別動画・別設定（path / videoId 違い）は従来どおり保存しない", async () => {
+    // path 違い
+    const s1 = setupForSave();
+    const k1 = s1.cacheKey;
+    content.scheduleSaveEpisodeCache(s1);
+    s1.path = "/ep/other";
+    await wait(1250);
+    assert.strictEqual(store[k1], undefined, "別 episode の桶に書いた（交差混入）");
+    let logs = (store.sp_diag_logs_v1 && store.sp_diag_logs_v1.logs) || [];
+    let skip = logs.filter((e) => e.emitStage === "cache-save-skipped-stale-session");
+    assert.strictEqual(skip.length, 1, "path_changed が記録されていない: " + JSON.stringify(logs.map((e) => e.emitStage)));
+    assert.strictEqual(skip[0].reason, "path_changed");
+
+    // videoId 違い（同一 path で動画だけ差し替わったケース）
+    const s2 = setupForSave();
+    const k2 = s2.cacheKey;
+    content.scheduleSaveEpisodeCache(s2);
+    s2.videoId = "vid-after";
+    await wait(1250);
+    assert.strictEqual(store[k2], undefined, "別動画の訳を同一桶に混入した");
+    logs = (store.sp_diag_logs_v1 && store.sp_diag_logs_v1.logs) || [];
+    skip = logs.filter((e) => e.emitStage === "cache-save-skipped-stale-session");
+    assert.ok(skip.some((e) => e.reason === "video_changed"), "video_changed ではない: " + JSON.stringify(skip.map((e) => e.reason)));
+
+    // videoId が unknown（送信中にまだ付いていない）だけなら**中止しない**＝起動直後の取りこぼし防止
+    const s3 = setupForSave();
+    const k3 = s3.cacheKey;
+    s3.videoId = null;
+    content.scheduleSaveEpisodeCache(s3);
+    s3.videoId = "vid-later";
+    await wait(1250);
+    assert.ok(store[k3], "videoId が unknown だっただけで保存を中止した（過剰中止）");
+    assert.ok(store[k3].__model, "videoId unknown 続行時にメタが欠落した");
+    assert.ok(Object.keys(store[k3].lines || {}).length >= 1, "行が空で保存された");
+  });
+
+  await test("8. capture が保存失敗を notes に出し、整理手順へ誘導する", async () => {
     fresh();
     store.sp_gemini_runtime_v1 = {
       activeModelId: "gemini-flash-lite-latest",
@@ -153,7 +244,7 @@ function fresh() {
     assert.ok(String(hit[0]).indexOf("spgtPruneStaleBuckets") >= 0, "整理手順へ誘導していない");
   });
 
-  await test("7. storage 使用量と STORAGE 行が出る", async () => {
+  await test("9. storage 使用量と STORAGE 行が出る", async () => {
     fresh();
     store.sp_gemini_runtime_v1 = {
       activeModelId: "gemini-flash-lite-latest",

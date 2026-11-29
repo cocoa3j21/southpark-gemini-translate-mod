@@ -1498,6 +1498,54 @@ function baseRuntime(halt) {
   });
 
 
+  // ---- 救済側の集計（cache_key_moved が 0 になった確認）----
+  store.sp_diag = true;
+  store.sp_diag_logs_v1 = {
+    logs: [
+      {
+        ts: T0 - 6000, stage: "cache-save-recovered", emitStage: "cache-save-recovered",
+        phase: "pre", key: "sp_cache_r11_a_gemini_m1_kotera_ctx1",
+        liveKey: "sp_cache_r11_a_gemini_m2_kotera_ctx1",
+        saveModel: "m1", liveModel: "m2", entries: 613
+      },
+      {
+        ts: T0 - 5000, stage: "cache-save-recovered", emitStage: "cache-save-recovered",
+        phase: "post", key: "sp_cache_r11_b_gemini_m1_kotera_ctx1", entries: 20
+      }
+    ]
+  };
+  const rRec = await capture();
+  store.sp_diag_logs_v1 = {
+    logs: [
+      {
+        ts: T0 - 4000, stage: "cache-save-skipped-stale-session",
+        emitStage: "cache-save-skipped-stale-session",
+        phase: "pre", reason: "cache_key_moved", key: "sp_cache_r11_c_gemini_m1_kotera_ctx1",
+        droppedEntries: 613
+      }
+    ]
+  };
+  const rOldCode = await capture();
+
+  await test("69. 救済集計と『cache_key_moved＝content.js 未更新』の判別が出る", () => {
+    assert.strictEqual(rRec.cacheSaveRecovered.events, 2, JSON.stringify(rRec.cacheSaveRecovered));
+    assert.strictEqual(rRec.cacheSaveRecovered.pre, 1);
+    assert.strictEqual(rRec.cacheSaveRecovered.post, 1);
+    assert.strictEqual(rRec.cacheSaveRecovered.savedEntries, 633);
+    assert.ok(
+      rRec.notes.some((n) => String(n).indexOf("旧桶へ保存して救済: 2 回 / 633 行") >= 0),
+      JSON.stringify(rRec.notes)
+    );
+    // 旧 code ではまだ捨てている、という確定証拠が出る
+    assert.strictEqual(rOldCode.cacheSaveSkipped.reasons.cache_key_moved, 1, JSON.stringify(rOldCode.cacheSaveSkipped));
+    assert.ok(
+      rOldCode.notes.some((n) => String(n).indexOf("content.js が本修正前") >= 0),
+      JSON.stringify(rOldCode.notes)
+    );
+    assert.strictEqual(rOldCode.cacheSaveRecovered.events, 0);
+  });
+
+
   console.log(`\n${passed} tests passed.`);
   process.exit(0);
 })().catch((e) => {
