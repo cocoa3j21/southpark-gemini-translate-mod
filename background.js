@@ -1466,7 +1466,23 @@ async function spgtCaptureSubtitleGap(opts) {
         " 件を 1 件も読めない（モデル切替/halt でトークンだけ変わった状態）。rebind 時のメモリ保持では救えない"
     );
   } else if (!liveToken) {
-    res.notes.push("cache-token / batch-send のいずれからも live 桶を特定できませんでした（content.js が古い可能性）");
+    /**
+     * 「live 桶が特定できない」には 2 種類ある。render が流れているなら content は生存で、
+     * **単にこの窓で送信/rebind が起きなかっただけ**（＝旧文言の「content.js が古い」は誤誘導）。
+     */
+    const alive = !!(res.diagFreshness && (res.diagFreshness.renderEntries || 0) > 0);
+    if (alive) {
+      res.notes.push(
+        "live 桶を確定できません（この窓に cache-token / batch-send が無い）＝**content は生存**" +
+        "（render " + res.diagFreshness.renderEntries + " 件）。送信もモデル切替も無かったためで、" +
+        "桶キーは page の `__spDebugCueCache().session.cacheKey` で確定する"
+      );
+    } else {
+      res.notes.push(
+        "live 桶を特定できません（cache-token / batch-send / render が全て無し）＝" +
+        "拡張再読込後にページを reload していない可能性（`diagFreshness.suspect` を見る）"
+      );
+    }
   }
   if (tokenSource === "batch-send(推定)") {
     res.notes.push("cache-token ログが無く、batch-send のモデル(" + liveToken + ")から live 桶を推定しました");
@@ -1803,9 +1819,17 @@ async function spgtCaptureSubtitleGap(opts) {
         "）＝保存側で蓄積が止まっている"
     );
   } else if (res.cueIdMultiKeySameBucket > 0) {
+    /**
+     * 実測 2026-11-29: ④/⑤/⑥のいずれも発火 0 件。A案は「同じ訳の別 ctxfp 世代を
+     * **今回書き直す**瞬間だけ」動く設計なので、0 件は概ね想定どおり。
+     * 旧文言（「保存側が動いていない」）は拡張未再読込を疑わせて誤誘導だった。
+     */
     res.notes.push(
-      "cache-fp-prune ログ 0 件かつ多重 lineKey " + res.cueIdMultiKeySameBucket +
-        " → まだ保存側が動いていない（拡張の再読込前）か、prune 条件に合っていない"
+      "cache-fp-prune 0 件は**概ね想定どおり**（発火＝同じ訳の別 ctxfp 世代を今回書き直す瞬間のみ）。" +
+      "多重 lineKey " + res.cueIdMultiKeySameBucket + " 件の内訳: ベース別名 " +
+      (res.multiKeyDiffProfile ? res.multiKeyDiffProfile.ctxfpPresenceMismatch : 0) +
+      " 件（Fix 4a で削除禁止）／削除候補 " + (res.multiKeyGcDroppableKeys || 0) +
+      " 件のみ。桶肥大の主因は跨モデル重複なので、容量を空けるなら `spgtPruneStaleBuckets`（dry-run→apply）側"
     );
   }
   /**

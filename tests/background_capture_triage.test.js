@@ -1451,6 +1451,53 @@ function baseRuntime(halt) {
 
 
 
+  // ---- notes の誤誘導修正（render が流れていれば content は生存）----
+  const liveNoteKey = "sp_cache_r11_" + encodeURIComponent("/ep/live") + "_gemini_" +
+    encodeURIComponent("gemini-3.1-flash-lite") + "_kotera_ctx1";
+  store.sp_diag = true;
+  store[liveNoteKey] = {
+    __format: "cue_v2", __revision: 11, __engine: "gemini", __model: "gemini-3.1-flash-lite",
+    lines: {
+      ["cue" + SEP + "m1" + SEP + "1" + SEP + "2" + SEP + "Stan" + SEP + "0"]: { trans: "訳M", orig: "Line M" },
+      ["cue" + SEP + "m1" + SEP + "1" + SEP + "2" + SEP + "Stan" + SEP + "0" + SEP + "ctxfp" + SEP + mkFp("m1", ["pA"], ["f1"])]: { trans: "訳M", orig: "Line M" }
+    }
+  };
+  store.sp_diag_logs_v1 = {
+    logs: [{
+      ts: Date.now() - 2000, stage: "render", emitStage: "render", currentTime: 1.5,
+      shownCueIds: ["m1"], translatedFlags: [true], resolveOutcomes: ["hit"],
+      keyParts: [["cue", "m1", "1", "2", "Stan", "0", "ctxfp", mkFp("m1", ["pA"], ["f1"])]]
+    }]
+  };
+  const rLive = await capture();
+
+  await test("67. render が流れている窓は『content は生存』で出す（旧文言の誤誘導を廃止）", () => {
+    assert.strictEqual(rLive.diagFreshness.suspect, null, JSON.stringify(rLive.diagFreshness));
+    assert.strictEqual(rLive.diagFreshness.renderEntries, 1);
+    assert.ok(
+      rLive.notes.some((n) => String(n).indexOf("content は生存") >= 0),
+      JSON.stringify(rLive.notes)
+    );
+    assert.ok(
+      !rLive.notes.some((n) => String(n).indexOf("content.js が古い可能性") >= 0),
+      "旧文言が残っている: " + JSON.stringify(rLive.notes)
+    );
+    assert.ok(rLive.cueIdMultiKeySameBucket >= 1, "多重 lineKey が計上されていない");
+    assert.ok(
+      rLive.notes.some((n) => String(n).indexOf("cache-fp-prune 0 件は**概ね想定どおり**") >= 0),
+      "prune 0 件の note が旧来の疑い表現のまま: " + JSON.stringify(rLive.notes)
+    );
+  });
+
+  await test("68. content 系が全て無い窓だけが『ページ reload 未実施』を言う", () => {
+    assert.ok(
+      rFrag.notes.some((n) => String(n).indexOf("live 桶を特定できません（cache-token / batch-send / render が全て無し）") >= 0),
+      JSON.stringify(rFrag.notes)
+    );
+    assert.ok(rFrag.notes.some((n) => String(n).indexOf("拡張再読込後にページを reload") >= 0));
+  });
+
+
   console.log(`\n${passed} tests passed.`);
   process.exit(0);
 })().catch((e) => {
