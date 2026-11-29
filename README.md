@@ -148,7 +148,22 @@ node browser/chromium_crx/southpark-gemini-translate-mod/tests/content_profile.t
 
 # 拡張機能全体の統合テストスイート（5項目）
 node browser/chromium_crx/test_mod_suite.mjs
+
+# 全テスト一括（78 ファイル）。緑の基準 = tests 78 / fail 0 / [PASS] 746、約15秒
+node --test --test-concurrency=4 "browser/chromium_crx/southpark-gemini-translate-mod/tests/*.test.js"
+
+# 1 ファイルだけ切り分けて再実行する場合（実タイマー依存のテストの間欠失敗を見たいとき）
+node --test --test-concurrency=1 "browser/chromium_crx/southpark-gemini-translate-mod/tests/content_deepl_inflight_orphan.test.js"
 ```
+
+> **`node --test` を使うときの注意**（2026-11-29 実測）
+>
+> - **ディレクトリ指定は不可**：`node --test tests` は `Cannot find module` で exit 1。
+>   グロブ指定（`"…/tests/*.test.js"`）が必須で、helper と fixture は対象外になります。
+> - **並列度は下げて使う**：省略すると既定（この機械で 11 並列）で走り、実タイマー依存の
+>   `content_deepl_inflight_orphan.test.js` が間欠的に失敗することがあります。
+>   `--test-concurrency=4` で 78/78 緑（約 15 秒）を確認済みで、`--test-concurrency=1` の全件走りは未実測です。
+> - 1 ファイルの切り分けは、上のコマンドのファイル名を書き換えて行います。
 
 ---
 
