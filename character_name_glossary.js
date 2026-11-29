@@ -432,6 +432,46 @@
       sourceUrl: fandomJaUrl("ミスター・スレイブ"),
       status: "candidate",
       notes: "en: Mr. Slave。訳語が確定していないため候補のみ（プロンプトに行を出さない）。"
+    },
+    {
+      id: "terrance",
+      englishFormal: "Terrance",
+      englishAliases: ["Terrance Henry Stoot"],
+      japaneseName: "テレンス",
+      japaneseAliases: [],
+      sourceUrl: WIKI_PORTAL_URL,
+      status: "adopted",
+      notes: "2026-11-29 実測で採用。Wikipedia JA 登場人物一覧「テレンス&フィリップ（Terrance and Phillip）」本名はテレンス・ヘンリーストゥート。**テランス は誤記**。Fandom ja 個別ページは 403 で確認不能のため wiki 側を採用根拠とした。",
+      promptPairs: [
+        ["Terrance", "テレンス"],
+        ["Terrance and Phillip", "テレンス&フィリップ"]
+      ]
+    },
+    {
+      id: "phillip",
+      englishFormal: "Phillip",
+      englishAliases: ["Phillip Niles Argyle"],
+      japaneseName: "フィリップ",
+      japaneseAliases: [],
+      sourceUrl: WIKI_PORTAL_URL,
+      status: "adopted",
+      notes: "2026-11-29 実測で採用。Wikipedia JA 同話項（テレンスの相方）。表記揺れ: テレンス＆フィリップ（全角）/ テレンス&フィリップ / テレンスアンドフィリップ。",
+      promptPairs: [
+        ["Phillip", "フィリップ"]
+      ]
+    },
+    {
+      id: "satan",
+      englishFormal: "Satan",
+      englishAliases: [],
+      japaneseName: "サタン",
+      japaneseAliases: [],
+      sourceUrl: WIKI_PORTAL_URL,
+      status: "adopted",
+      notes: "2026-11-29 実測で採用。Wikipedia JA「サタン（Satan）」＝地獄の支配者（悪魔）。息子ダミアン（同話項あり）は別エントリ化しない（1 回限りの転校生）。",
+      promptPairs: [
+        ["Satan", "サタン"]
+      ]
     }
   ];
 

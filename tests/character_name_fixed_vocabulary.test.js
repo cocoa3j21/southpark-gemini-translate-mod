@@ -129,4 +129,19 @@ test("11. 出典定数が公開されている", () => {
   assert.ok(names.WIKI_PORTAL_URL.includes("ja.wikipedia.org/wiki"));
 });
 
+test("12. 2026-11-29 追加分（テレンス／フィリップ／サタン）と、見送り分の不採用を検証", () => {
+  assert.ok(lines.includes("Terrance → テレンス"), "Terrance 未収録");
+  assert.ok(lines.includes("Phillip → フィリップ"), "Phillip 未収録");
+  assert.ok(lines.includes("Satan → サタン"), "Satan 未収録");
+  assert.ok(lines.includes("Terrance and Phillip → テレンス&フィリップ"), "コンビ名 未収録");
+  // Wikipedia JA 実測では「テレンス」。誤記の「テランス」を行として立てない
+  assert.ok(!lines.some((l) => l.includes("テランス")), "誤記テランスが混入");
+  // Heidi は出典（Wikipedia JA 一覧・Fandom ja）で表記を確認できなかったため未採用
+  assert.ok(!lines.some((l) => l.includes("Heidi")), "未確認の Heidi を採用した");
+  // 実在人物（サッダーム・フセイン）は固定しない契約を維持（#9 の拡張）
+  assert.ok(!block.includes("サッダーム"), "実在人物が混入");
+  // 候補は mr_slave のまま（adopted 増で candidate を増やさない）
+  assert.deepStrictEqual(names.getCandidateEntries().map((r) => r.id), ["mr_slave"]);
+});
+
 console.log(`\n${passed} tests passed.`);
