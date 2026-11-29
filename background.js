@@ -689,6 +689,164 @@ async function spgtPruneStaleBuckets(opts) {
   return res;
 }
 
+/**
+ * capture の storage 保存専用スリム化。
+ * 返り値（console 側）は完全な res のまま、**storage に書く分だけ**を縮める。
+ * 実測 2026-11-29: diag 系が 1.36 MB（使用量の 17.6%）を占め、桶（訳）を押し出していた。
+ * escape hatch: `spgtCaptureSubtitleGap({ storeFullCapture: true })` で従来どおり全量保存。
+ */
+const CAPTURE_SLIM_ARRAY = {
+  caches: 10, cacheEpisodes: 4, triage: 16, keyDiff: 8, bucketOrphans: 16,
+  multiKeySamples: 2, renderTail: 4, renderEmptyTail: 4, cacheRebind: 3,
+  cacheTokenTail: 2, displaySkipReasons: 12, holdMiss: 12, haltEvents: 5,
+  modelFallbackPairs: 4, notes: 40, stageCounts: 24
+};
+const CAPTURE_SLIM_ARRAY_DEFAULT = 16;
+const CAPTURE_SLIM_STR = 140;
+const CAPTURE_SLIM_DEPTH = 7;
+
+function slimCaptureValue(value, keyName, depth, cuts) {
+  if (typeof value === "string") {
+    if (value.length > CAPTURE_SLIM_STR) {
+      cuts.str += 1;
+      return value.slice(0, CAPTURE_SLIM_STR) + "…" + value.length + "字";
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    const cap = CAPTURE_SLIM_ARRAY[keyName] || CAPTURE_SLIM_ARRAY_DEFAULT;
+    let src = value;
+    if (value.length > cap) {
+      cuts.arrays.push({ key: keyName || "(root)", from: value.length, to: cap });
+      src = value.slice(0, cap);
+    }
+    if (depth >= CAPTURE_SLIM_DEPTH) {
+      cuts.depth += 1;
+      return src.slice(0, 4).map(() => "[deep]");
+    }
+    return src.map((v) => slimCaptureValue(v, "", depth + 1, cuts));
+  }
+  if (value && typeof value === "object") {
+    if (depth >= CAPTURE_SLIM_DEPTH) {
+      cuts.depth += 1;
+      return "[deep]";
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = slimCaptureValue(v, k, depth + 1, cuts);
+    return out;
+  }
+  return value;
+}
+
+function buildSlimCapturePayload(src) {
+  const cuts = { arrays: [], str: 0, depth: 0 };
+  const payload = slimCaptureValue(src, "", 0, cuts);
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    payload.__slim = {
+      at: new Date().toISOString(),
+      arrayCuts: cuts.arrays,
+      longStrings: cuts.str,
+      deepCuts: cuts.depth
+    };
+  }
+  return { payload, cuts };
+}
+
+const DEFAULT_DIAG_TRIM_ENTRIES = 600;
+
+/**
+ * diag ログの間引き。**dry-run 既定**（apply:true を渡すまで一切書き込まない）。
+ *
+ * 訳（`sp_cache_r*`）・設定・runtime には**一切触れない**。対象は次の 2 キーだけ:
+ *   - `sp_diag_logs_v1` : 末尾 maxEntries 件に切り詰める（＝**新しい方を残す**）
+ *   - `sp_diag_capture_v1` : `dropCapture: true` のときだけ削除
+ *
+ * @param {{maxEntries?:number, apply?:boolean, dropCapture?:boolean}} opts
+ * @returns {Promise<object>} 前後件数・前後バイト・stage 内訳・ freedBytes・applied
+ */
+async function spgtTrimDiagLogs(opts) {
+  const o = opts || {};
+  const apply = o.apply === true;
+  const maxEntries = Number.isFinite(o.maxEntries) && o.maxEntries > 0
+    ? Math.floor(o.maxEntries)
+    : DEFAULT_DIAG_TRIM_ENTRIES;
+  const dropCapture = o.dropCapture === true;
+  const res = {
+    ok: true,
+    at: new Date().toISOString(),
+    applied: false,
+    maxEntries,
+    touchKeys: ["sp_diag_logs_v1"].concat(dropCapture ? ["sp_diag_capture_v1"] : []),
+    bucketKeysTouched: 0,
+    beforeEntries: 0,
+    afterEntries: 0,
+    removedEntries: 0,
+    beforeBytes: 0,
+    afterBytes: 0,
+    freedBytes: 0,
+    byStageBefore: {},
+    byStageAfter: {},
+    captureBytesBefore: 0,
+    captureBytesAfter: 0,
+    captureDropped: dropCapture,
+    notes: []
+  };
+  let all = {};
+  try {
+    all = (await chrome.storage.local.get(["sp_diag_logs_v1", "sp_diag_capture_v1"])) || {};
+  } catch (e) {
+    res.ok = false;
+    res.notes.push("storage 読み取り失敗: " + e.message);
+    return res;
+  }
+  const holder = all.sp_diag_logs_v1;
+  const logs = holder && Array.isArray(holder.logs) ? holder.logs : [];
+  const stageOf = (e) => (e && (e.emitStage || e.stage)) || "(none)";
+  res.beforeEntries = logs.length;
+  res.beforeBytes = measureTextUnits(stringifySafe(holder)).utf8;
+  logs.forEach((e) => { const s = stageOf(e); res.byStageBefore[s] = (res.byStageBefore[s] || 0) + 1; });
+  const keep = logs.length > maxEntries ? logs.slice(logs.length - maxEntries) : logs.slice();
+  res.afterEntries = keep.length;
+  res.removedEntries = res.beforeEntries - keep.length;
+  res.afterBytes = measureTextUnits(stringifySafe({ logs: keep })).utf8;
+  res.freedBytes = Math.max(0, res.beforeBytes - res.afterBytes);
+  keep.forEach((e) => { const s = stageOf(e); res.byStageAfter[s] = (res.byStageAfter[s] || 0) + 1; });
+  res.captureBytesBefore = measureTextUnits(stringifySafe(all.sp_diag_capture_v1)).utf8;
+  res.captureBytesAfter = dropCapture ? 0 : res.captureBytesBefore;
+
+  if (!res.removedEntries && !dropCapture) {
+    res.notes.push(
+      "間引き不要（" + logs.length + " 件 ≤ maxEntries " + maxEntries + "）。書き込みません"
+    );
+    return res;
+  }
+  if (!apply) {
+    res.notes.push(
+      "dry-run（書き込みゼロ）: " + res.removedEntries + " 件削除で " + Math.round(res.freedBytes / 1024) + " KiB、" +
+      (dropCapture ? "capture " + Math.round(res.captureBytesBefore / 1024) + " KiB も削除" : "capture は維持") +
+      "。適用するなら await spgtTrimDiagLogs({ apply: true, maxEntries: " + maxEntries + " })"
+    );
+    return res;
+  }
+  try {
+    if (res.removedEntries) {
+      const nextHolder = Object.assign({}, holder || {}, { logs: keep });
+      await chrome.storage.local.set({ sp_diag_logs_v1: nextHolder });
+    }
+    if (dropCapture) await chrome.storage.local.remove("sp_diag_capture_v1");
+    res.applied = true;
+    res.notes.push(
+      "適用済み: ログ " + res.removedEntries + " 件削除（" + Math.round(res.freedBytes / 1024) + " KiB）" +
+      (dropCapture ? " / capture 削除（" + Math.round(res.captureBytesBefore / 1024) + " KiB）" : "") +
+      "。訳（sp_cache_r*）は未変更"
+    );
+  } catch (e) {
+    res.ok = false;
+    res.notes.push("書き込み失敗: " + e.message);
+  }
+  return res;
+}
+
 async function spgtCaptureSubtitleGap(opts) {
   const o = opts || {};
   const LOG_LIMIT = typeof o.logLimit === "number" ? o.logLimit : 1500;
@@ -1891,9 +2049,33 @@ async function spgtCaptureSubtitleGap(opts) {
   res.triageSummary = res.triage.reduce((m, r) => ((m[r.layer] = (m[r.layer] || 0) + 1), m), {});
   res.notes.push("inCache 判定はキャッシュ全件の cueId 集合で実施（cueIdSample は表示用のため判定に不使用）。cacheTotalCueIds が総数");
 
+  /**
+   * 保存はスリム版、返り値は完全版のままとする（console 出力は落ちていない）。
+   * res.captureStorage に全量／実保存バイトを出し、削減効果を実測で見えるようにする。
+   */
   try {
-    await chrome.storage.local.set({ sp_diag_capture_v1: { at: res.capturedAt, payload: res } });
-    res.notes.push("sp_diag_capture_v1 にも保存済み");
+    const useFull = o.storeFullCapture === true;
+    const built = useFull ? { payload: res, cuts: { arrays: [], str: 0, depth: 0 } } : buildSlimCapturePayload(res);
+    const fullBytes = measureTextUnits(stringifySafe(res)).utf8;
+    const slimBytes = measureTextUnits(stringifySafe(built.payload)).utf8;
+    const savedBytes = useFull ? fullBytes : slimBytes;
+    res.captureStorage = {
+      mode: useFull ? "full" : "slim",
+      fullBytes,
+      slimBytes,
+      savedBytes,
+      savedKib: Math.round(savedBytes / 1024),
+      fullKib: Math.round(fullBytes / 1024),
+      arrayCuts: built.cuts.arrays.length,
+      longStrings: built.cuts.str,
+      deepCuts: built.cuts.depth
+    };
+    await chrome.storage.local.set({ sp_diag_capture_v1: { at: res.capturedAt, payload: built.payload } });
+    res.notes.push(
+      "sp_diag_capture_v1 にも保存済み（" + res.captureStorage.mode + " " + res.captureStorage.savedKib +
+      " KiB / 全量なら " + res.captureStorage.fullKib + " KiB" +
+      (useFull ? "" : "、配列 " + res.captureStorage.arrayCuts + " 件を切り詰め") + "）"
+    );
   } catch (e) {
     res.notes.push("capture 保存失敗: " + e.message);
   }
@@ -4684,6 +4866,8 @@ if (typeof module !== "undefined" && module.exports) {
     executeGeminiCallWithAdaptiveModel,
     spgtCaptureSubtitleGap,
     spgtPruneStaleBuckets,
+    spgtTrimDiagLogs,
+    buildSlimCapturePayload,
     parseCacheKeyShape,
     classifyLineKeyVariants,
     measureTextUnits,

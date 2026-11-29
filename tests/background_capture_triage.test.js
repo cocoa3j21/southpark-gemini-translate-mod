@@ -25,6 +25,7 @@ global.chrome = {
         return out;
       },
       set: async (obj) => Object.assign(store, obj),
+      remove: async (keys) => { for (const k of [].concat(keys)) delete store[k]; },
       // Chrome は常に提供するのでモックにも入れる（storage 内訳の分岐を実際に通すため）
       getBytesInUse: async () => JSON.stringify(store).length
     },
@@ -1187,6 +1188,113 @@ function baseRuntime(halt) {
       "桶選択側の note が消えた（非退化）: " + JSON.stringify(rKm.notes)
     );
   });
+
+  // ===== diag 軽量化（保存スリム化 ＋ spgtTrimDiagLogs） =====
+
+  const slimFp = "ctxfp" + SEP + "y".repeat(220);
+  for (let i = 0; i < 12; i++) {
+    const mk = "sp_cache_r11_" + encodeURIComponent("/ep/slim") + "_gemini_" +
+      encodeURIComponent("gemini-lite-slim-" + i) + "_kotera_ctx1";
+    store[mk] = {
+      __format: "cue_v2", __revision: 11, __engine: "gemini",
+      __model: "gemini-lite-slim-" + i,
+      lines: { ["cue" + SEP + "c1" + SEP + "1" + SEP + "2" + SEP + "Stan" + SEP + "0" + SEP + slimFp]: { trans: "訳" + i } }
+    };
+  }
+  const bucketsBefore = Object.keys(store).filter((k) => k.indexOf("sp_cache_r") === 0).length;
+  const rSlim = await capture();
+  const slimStored = JSON.parse(JSON.stringify(store.sp_diag_capture_v1.payload));
+  const rFull = await capture({ storeFullCapture: true });
+  const fullStored = JSON.parse(JSON.stringify(store.sp_diag_capture_v1.payload));
+
+  await test("57. buildSlimCapturePayload は配列と長文を削り、入力を汚さない", () => {
+    const big = { caches: [], notes: [] };
+    for (let i = 0; i < 14; i++) {
+      big.caches.push({ key: "sp_cache_r11_x_" + i, lines: { a: { trans: "あ".repeat(200) } } });
+    }
+    const out = bg.buildSlimCapturePayload(big);
+    assert.strictEqual(out.payload.caches.length, 10, "caches が上限 10 に切れていない");
+    assert.ok(
+      out.cuts.arrays.some((c) => c.key === "caches" && c.from === 14 && c.to === 10),
+      JSON.stringify(out.cuts.arrays)
+    );
+    assert.ok(out.payload.caches[0].lines.a.trans.length < 200, "長文が丸まらない");
+    assert.ok(out.cuts.str >= 1, "longStrings が計上されていない");
+    assert.ok(out.payload.__slim && out.payload.__slim.arrayCuts.length >= 1, "__slim が無い");
+    assert.strictEqual(big.caches.length, 14, "入力を汚した（非破壊であるべき）");
+  });
+
+  await test("58. capture の保存はスリム／返り値は完全。storeFullCapture で全量に戻す", () => {
+    assert.strictEqual(rSlim.captureStorage.mode, "slim", JSON.stringify(rSlim.captureStorage));
+    assert.ok(Array.isArray(rSlim.caches) && rSlim.caches.length >= 11, "console 側 caches が少ない: " + (rSlim.caches || []).length);
+    const p = slimStored;
+    assert.ok(p.__slim, "保存 payload に __slim が無い");
+    assert.ok(p.caches.length <= 10, "保存側が切り詰められていない: " + p.caches.length);
+    assert.ok(rSlim.caches.length > p.caches.length, "console と保存の件数が変わらない");
+    assert.ok(rSlim.captureStorage.fullBytes > rSlim.captureStorage.slimBytes, "削減が計上されていない");
+    assert.ok(
+      rSlim.notes.some((n) => String(n).indexOf("sp_diag_capture_v1 にも保存済み（slim") >= 0),
+      JSON.stringify(rSlim.notes)
+    );
+    assert.strictEqual(rFull.captureStorage.mode, "full");
+    const p2 = fullStored;
+    assert.ok(!p2.__slim, "全量保存なのに __slim が入っている");
+    assert.strictEqual(p2.caches.length, rFull.caches.length, "全量保存で件数が一致しない");
+    assert.strictEqual(rFull.captureStorage.fullBytes, rFull.captureStorage.savedBytes);
+  });
+
+  store.sp_diag_logs_v1 = {
+    logs: Array.from({ length: 40 }, (unused, i) => ({
+      ts: T0 - (40 - i) * 1000,
+      stage: i % 2 ? "render" : "batch-send",
+      emitStage: i % 2 ? "render" : "batch-send",
+      currentTime: i
+    }))
+  };
+  const trimDry = await bg.spgtTrimDiagLogs({ maxEntries: 10 });
+  const logsAfterDry = store.sp_diag_logs_v1.logs.length;
+  const trimApply = await bg.spgtTrimDiagLogs({ maxEntries: 10, apply: true });
+  const bucketsAfter = Object.keys(store).filter((k) => k.indexOf("sp_cache_r") === 0).length;
+  const trimAgain = await bg.spgtTrimDiagLogs({ maxEntries: 10 });
+
+  await test("59. spgtTrimDiagLogs は dry-run 既定（apply なしでは書き込まない）", () => {
+    assert.strictEqual(trimDry.applied, false, "dry-run で applied=true");
+    assert.strictEqual(trimDry.beforeEntries, 40);
+    assert.strictEqual(trimDry.afterEntries, 10);
+    assert.strictEqual(trimDry.removedEntries, 30);
+    assert.ok(trimDry.freedBytes > 0, "freedBytes が無い: " + trimDry.freedBytes);
+    assert.deepStrictEqual(trimDry.touchKeys, ["sp_diag_logs_v1"], "触るキーが想定と違う");
+    assert.strictEqual(trimDry.bucketKeysTouched, 0);
+    assert.ok(
+      trimDry.notes.some((n) => String(n).indexOf("dry-run（書き込みゼロ）") >= 0),
+      JSON.stringify(trimDry.notes)
+    );
+    assert.strictEqual(logsAfterDry, 40, "dry-run で storage を書き換えた");
+  });
+
+  await test("60. apply:true は新しい末尾だけ残す。訳（sp_cache_r*）は無傷", () => {
+    assert.strictEqual(trimApply.applied, true);
+    assert.strictEqual(store.sp_diag_logs_v1.logs.length, 10);
+    assert.strictEqual(store.sp_diag_logs_v1.logs[9].currentTime, 39, "新しい方を残していない");
+    assert.strictEqual(store.sp_diag_logs_v1.logs[0].currentTime, 30, "末尾 10 件でない");
+    assert.strictEqual(bucketsAfter, bucketsBefore, "訳キーの数が変わった");
+    assert.strictEqual(trimApply.bucketKeysTouched, 0);
+    assert.ok(
+      trimApply.notes.some((n) => String(n).indexOf("訳（sp_cache_r*）は未変更") >= 0),
+      JSON.stringify(trimApply.notes)
+    );
+  });
+
+  await test("61. 2 回目は間引き不要（冪等）。dry-run でも書き込まない", () => {
+    assert.strictEqual(trimAgain.removedEntries, 0, "冪等でない: " + trimAgain.removedEntries);
+    assert.strictEqual(trimAgain.applied, false);
+    assert.strictEqual(trimAgain.freedBytes, 0);
+    assert.ok(
+      trimAgain.notes.some((n) => String(n).indexOf("間引き不要") >= 0),
+      JSON.stringify(trimAgain.notes)
+    );
+  });
+
 
   console.log(`\n${passed} tests passed.`);
   process.exit(0);
