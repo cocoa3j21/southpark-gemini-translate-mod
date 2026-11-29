@@ -914,11 +914,26 @@ async function spgtCaptureSubtitleGap(opts) {
     contentStagesPresent: CONTENT_STAGES.filter((s) => (byStage[s] || []).length > 0),
     contentStagesMissing: CONTENT_STAGES.filter((s) => !((byStage[s] || []).length > 0)),
     renderEntries: renderLogs.length,
+    /** render がリングを占有していると、cache-load / batch-send 等は数秒で押し出されて消える */
+    renderSharePct: logs.length ? Math.round((renderLogs.length / logs.length) * 1000) / 10 : null,
+    evictionRisk: logs.length >= 1500 && renderLogs.length / Math.max(1, logs.length) > 0.8 ? "high" : "low",
     lastRenderAgeSec: renderLogs.length
       ? Math.max(0, Math.round((nowMs - (Number(renderLogs[renderLogs.length - 1].ts) || 0)) / 1000))
       : null,
     suspect: null
   };
+  /**
+   * 「 LOAD / REBIND / batch-send が空」を**未発火と読み違えない**ための申告。
+   * リング上限（SP_DIAG_MAX_ENTRIES=1500）に張り付き、かつ render が大半を占めると、
+   * まったく発火したばかりのイベントでも数秒で追放される（実測 2026-11-29: render 1465/1500）。
+   */
+  if (res.diagFreshness.evictionRisk === "high") {
+    res.notes.push(
+      "diag ログが上限張り付き（" + logs.length + " 件）で render が " + res.diagFreshness.renderSharePct +
+      "% を占有 → **cache-load / batch-send / cache-rebind は未発火ではなく押し出された可能性**。" +
+      "それらを見たい場合は発生の数秒以内に capture する（`LOAD` 空を『復経ゼロ』と読まない）"
+    );
+  }
   if (!res.diagEnabled) {
     res.diagFreshness.suspect = "diag_off";
   } else if (!logs.length) {

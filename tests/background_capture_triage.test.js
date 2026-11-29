@@ -1546,6 +1546,42 @@ function baseRuntime(halt) {
   });
 
 
+    // ---- リング占有（render 肥大で他 stage が追放される）申告 ----
+  const many = [];
+  for (let i = 0; i < 1500; i++) {
+    many.push({
+      ts: Date.now() - (1500 - i) * 5,
+      stage: i < 1470 ? "render" : "batch-send",
+      emitStage: i < 1470 ? "render" : "batch-send",
+      currentTime: 10 + i * 0.01,
+      shownCueIds: ["r" + i],
+      translatedFlags: [true],
+      resolveOutcomes: ["hit"],
+      keyParts: [["cue", "r" + i, "1", "2", "", "0"]]
+    });
+  }
+  store.sp_diag = true;
+  store.sp_diag_logs_v1 = { logs: many };
+  const rRing = await capture();
+
+  await test("70. render がリングを占有中は『未発火ではなく追放』を申告する", () => {
+    assert.strictEqual(rRing.diagFreshness.logCount, 1500);
+    assert.ok(rRing.diagFreshness.renderSharePct > 97 && rRing.diagFreshness.renderSharePct <= 100,
+      "renderSharePct 不正: " + rRing.diagFreshness.renderSharePct);
+    assert.strictEqual(rRing.diagFreshness.evictionRisk, "high", JSON.stringify(rRing.diagFreshness));
+    assert.ok(
+      rRing.notes.some((n) => String(n).indexOf("押し出された可能性") >= 0),
+      JSON.stringify(rRing.notes.slice(-4))
+    );
+    assert.ok(
+      rRing.notes.some((n) => String(n).indexOf("LOAD` 空を『復経ゼロ』と読まない") >= 0),
+      "読み違え防止の文言が無い"
+    );
+    // 短窓では high にならない（誤発火なし）
+    assert.strictEqual(rGood.diagFreshness.evictionRisk, "low", JSON.stringify(rGood.diagFreshness));
+  });
+
+
   console.log(`\n${passed} tests passed.`);
   process.exit(0);
 })().catch((e) => {
