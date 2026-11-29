@@ -907,6 +907,17 @@ async function spgtCaptureSubtitleGap(opts) {
   const nowMs = Date.now();
   const newestTs = logs.length ? Number(logs[logs.length - 1].ts) || 0 : 0;
   const renderLogs = byStage.render || [];
+  const oldestTs = logs.length ? Number(logs[0].ts) || 0 : 0;
+  /**
+   * 追放の実害は「件数」ではなく**リングが保持できている時間**で決まる。
+   * 実測⑫（2026-11-29）: 間引き後は 484 件 / 625 秒 = 0.77 件/秒 で render 80.6% だったが、
+   * リングは 10 分以上を保持できていたため **cache-load 等は追放されていない**（＝その窓で発火しなかっただけ）。
+   * 実測⑪（300 件 / 約30秒）は逆に、保持時間が短く追放の影響が出ていた。
+   */
+  const coverageSec = (newestTs && oldestTs && newestTs > oldestTs) ? Math.round((newestTs - oldestTs) / 1000) : 0;
+  const eventsPerSec = coverageSec > 0 ? Math.round((logs.length / coverageSec) * 100) / 100 : null;
+  const renderShare = logs.length ? renderLogs.length / logs.length : 0;
+  const coverageOk = coverageSec >= 180;
   res.diagFreshness = {
     logCount: logs.length,
     newestAgeSec: newestTs ? Math.max(0, Math.round((nowMs - newestTs) / 1000)) : null,
@@ -915,14 +926,17 @@ async function spgtCaptureSubtitleGap(opts) {
     contentStagesMissing: CONTENT_STAGES.filter((s) => !((byStage[s] || []).length > 0)),
     renderEntries: renderLogs.length,
     /** render がリングを占有していると、cache-load / batch-send 等は数秒で押し出されて消える */
-    renderSharePct: logs.length ? Math.round((renderLogs.length / logs.length) * 1000) / 10 : null,
-    /**
-     * 実測⑪（2026-11-29）で **上限 1500 に張り付いていなくても占有は起きる** と判明した
-     * （`logCount:300 / render 281 = 93.7%`、`lastRenderAgeSec:155`）。
-     * 件数上限に達した時だけ warns する式だと、間引き直後のリングで偽の low を出す。
-     * → 判定は**占有率**基準にし、少数窓での誤検出だけ 200 件下限で避ける。
-     */
-    evictionRisk: logs.length >= 200 && renderLogs.length / Math.max(1, logs.length) > 0.8 ? "high" : "low",
+    renderSharePct: logs.length ? Math.round(renderShare * 1000) / 10 : null,
+    /** high=追放の実害あり / watch=占有しているが保持時間が十分（未発火） / low=問題なし */
+    evictionRisk: renderShare > 0.8 ? (coverageOk ? "watch" : "high") : "low",
+    /** リングが保持している時間と事件速度（間引き前後の比較に使う） */
+    coverageSec,
+    eventsPerSec,
+    /** 欠けている stage が「追放」なのか「この窓で発火なし」なのか */
+    stageGaps: CONTENT_STAGES.reduce((m, s) => {
+      if (!((byStage[s] || []).length > 0)) m[s] = renderShare > 0.8 && !coverageOk ? "evicted" : "not-emitted-in-window";
+      return m;
+    }, {}),
     lastRenderAgeSec: renderLogs.length
       ? Math.max(0, Math.round((nowMs - (Number(renderLogs[renderLogs.length - 1].ts) || 0)) / 1000))
       : null,
@@ -930,15 +944,20 @@ async function spgtCaptureSubtitleGap(opts) {
   };
   /**
    * 「 LOAD / REBIND / batch-send が空」を**未発火と読み違えない**ための申告。
-   * リング上限（SP_DIAG_MAX_ENTRIES=1500）に張り付き、かつ render が大半を占めると、
-   * まったく発火したばかりのイベントでも数秒で追放される（実測 2026-11-29: render 1465/1500）。
+   * 実測⑩では リング上限 1500 に render が張り付き（97.5%）数秒で追放していた。
    */
   if (res.diagFreshness.evictionRisk === "high") {
     res.notes.push(
       "diag ログ " + logs.length + " 件のうち render が " + res.diagFreshness.renderSharePct +
-      "% を占有 → **cache-load / batch-accept / cache-token は未発火ではなく押し出された可能性**。" +
-      "それらを見たい場合は発生の数秒以内に capture するか、`spgtTrimDiagLogs` で間引く" +
+      "% を占有し、保持は " + coverageSec + " 秒分だけ → **cache-load / batch-accept / cache-token は" +
+      "未発火ではなく押し出された可能性**。発生の数秒以内に capture か `spgtTrimDiagLogs` で間引く" +
       "（`LOAD` 空を『復経ゼロ』と読まない）"
+    );
+  } else if (res.diagFreshness.evictionRisk === "watch") {
+    res.notes.push(
+      "render 占有 " + res.diagFreshness.renderSharePct + "% だがリングは " + coverageSec +
+      " 秒分（" + eventsPerSec + " 件/秒）を保持 → **追放は起きていない**。欠けている stage はこの窓で発火しただけ" +
+      "（" + Object.keys(res.diagFreshness.stageGaps).join(" / ") + "）"
     );
   }
   if (!res.diagEnabled) {

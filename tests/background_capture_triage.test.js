@@ -1649,6 +1649,41 @@ function baseRuntime(halt) {
   });
 
 
+    // 実測⑫ の形（484件 / 625秒 / render 80.6%）＝間引き後は「追放」ではなく「未発火」
+  const live12 = [];
+  for (let i = 0; i < 484; i++) {
+    const isRender = i < 390;
+    live12.push({
+      ts: Date.now() - (484 - i) * 1292, // 約 625 秒にわたって分布
+      stage: isRender ? "render" : "batch-send",
+      emitStage: isRender ? "render" : "batch-send",
+      currentTime: 1000 + i,
+      shownCueIds: isRender ? ["live" + i] : undefined,
+      translatedFlags: isRender ? [true] : undefined,
+      resolveOutcomes: isRender ? ["hit"] : undefined,
+      keyParts: isRender ? [["cue", "live" + i, "1", "2", "", "0"]] : undefined,
+      cueCount: isRender ? undefined : 20
+    });
+  }
+  store.sp_diag = true;
+  store.sp_diag_logs_v1 = { logs: live12, meta: { maxEntries: 1500 } };
+  const rThrottled = await capture();
+
+  await test("73. 間引き後は watch（占有だが追放なし）。欠落 stage は not-emitted", () => {
+    const f = rThrottled.diagFreshness;
+    assert.ok(f.coverageSec > 500, "coverageSec 不正: " + f.coverageSec);
+    assert.ok(f.eventsPerSec > 0.5 && f.eventsPerSec < 1.5, "eventsPerSec 不正: " + f.eventsPerSec);
+    assert.strictEqual(f.renderSharePct, 80.6, JSON.stringify(f));
+    assert.strictEqual(f.evictionRisk, "watch", "追放していないのに " + f.evictionRisk);
+    assert.strictEqual(f.stageGaps["batch-accept"], "not-emitted-in-window", JSON.stringify(f.stageGaps));
+    assert.strictEqual(f.stageGaps["cache-token"], "not-emitted-in-window", JSON.stringify(f.stageGaps));
+    assert.ok(
+      rThrottled.notes.some((n) => String(n).indexOf("追放は起きていない") >= 0),
+      JSON.stringify(rThrottled.notes.slice(-3))
+    );
+  });
+
+
   console.log(`\n${passed} tests passed.`);
   process.exit(0);
 })().catch((e) => {
