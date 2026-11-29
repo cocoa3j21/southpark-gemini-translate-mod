@@ -1073,12 +1073,41 @@ async function spgtCaptureSubtitleGap(opts) {
       excludedUntil: rt.excludedUntil || {},
       excludedMeta: rt.excludedMeta || {},
       unavailableModels: Object.keys(rt.unavailableModels || {}),
+      /**
+       * F3: 除窗外観は live 判定を使う。永続 Object の excludedUntil は期限切れが残り得る
+       * （削除は isModelExcluded() の lazy delete のみ＝gemini_model_selector.js:604-607）。
+       * getGeminiModelStatusSnapshot は live の Map ランタイムを読むので、
+       * ここで取るのが「今まさに除外中」の唯一正しい集合。失敗時は null に縮退（診断専用）。
+       */
+      transientExclusions: (() => {
+        try {
+          const snap = typeof getGeminiModelStatusSnapshot === "function" ? getGeminiModelStatusSnapshot() : null;
+          return snap && Array.isArray(snap.transientExclusions) ? snap.transientExclusions : null;
+        } catch (e) {
+          return null;
+        }
+      })(),
       listCacheAgeMs: rt.listCache && typeof rt.listCache.at === "number" ? Date.now() - rt.listCache.at : null,
       availableIds: avail,
       liteInListCache: avail.filter(isLite),
       nonLiteInListCache: avail.filter((id) => !isLite(id)),
       nonTranslationLiteInListCache: nonTranslationLite
     };
+    /**
+     * F3: 「今まさに除外中」と「解除済みなのに永続 Object に残っている」を分ける。
+     * live 判定（transientExclusions）が取れない場合のみ、従来の永続 Object 一覧へ後退する。
+     */
+    {
+      const te = Array.isArray(res.runtime.transientExclusions) ? res.runtime.transientExclusions : null;
+      const persisted = Object.keys(rt.excludedUntil || {});
+      res.runtime.excluded = te ? te.map((x) => x.modelId) : persisted;
+      res.runtime.excludedStale = te
+        ? persisted.filter((k) => !te.some((x) => x.modelId === k))
+        : [];
+      res.runtime.recoveryEtaMin = te && te.length
+        ? Math.ceil(Math.max.apply(null, te.map((x) => x.remainMs || 0)) / 60000)
+        : 0;
+    }
     if (nonTranslationLite.length) {
       res.notes.push("一覧に別モダリティ専用 Lite が残存: " + nonTranslationLite.join(",") + "（候補からは除外済み。active になったら即 429）");
     }
@@ -2332,7 +2361,9 @@ async function spgtCaptureSubtitleGap(opts) {
       active: res.runtime ? res.runtime.activeModelId : null,
       halted: res.runtime ? res.runtime.halted : null,
       pauseRemainMs: res.runtime ? res.runtime.sendPauseRemainMs : null,
-      excluded: res.runtime ? Object.keys(res.runtime.excludedUntil || {}) : [],
+      excluded: res.runtime ? res.runtime.excluded : [],
+      excludedStale: res.runtime ? res.runtime.excludedStale : [],
+      recoveryEtaMin: res.runtime ? res.runtime.recoveryEtaMin : 0,
       unavailable: res.runtime ? res.runtime.unavailableModels : [],
       modelFallbackEvents: res.modelFallbackAccept ? res.modelFallbackAccept.events : 0,
       modelFallbackPairs: res.modelFallbackAccept ? res.modelFallbackAccept.pairs : [],

@@ -1684,6 +1684,63 @@ function baseRuntime(halt) {
   });
 
 
+  // ---- ケース24: F3 除窗外観（live 判定を使い、期限切れ・eligible 外は excludedStale へ回す） ----
+  const EX_ID = "gemini-3.5-flash-lite";
+  const EX_LIVE = Date.now() + 60000;
+  bg.setGeminiRuntimeForTests({
+    activeModelId: null,
+    excludedUntil: { [EX_ID]: EX_LIVE },
+    unavailableModels: {},
+    geminiHalt: { active: false, reason: null, since: null, detail: null },
+    listCache: { at: Date.now(), availableIds: [EX_ID, "gemini-flash-lite-latest"], apiVersion: "v1beta" }
+  });
+  store.sp_gemini_runtime_v1 = {
+    activeModelId: null,
+    // 永続 Object 側は「有効 1 + 期限切れ 1 + eligible 外 1」＝⑲の実機と同じ形
+    excludedUntil: {
+      [EX_ID]: EX_LIVE,
+      "gemini-flash-lite-latest": Date.now() - 60000,
+      "gemini-3.8-flash-lite-tts": Date.now() - 120000
+    },
+    excludedMeta: {},
+    unavailableModels: {},
+    geminiHalt: { active: false },
+    sendPauseUntil: 0,
+    listCache: { at: Date.now(), availableIds: [EX_ID, "gemini-flash-lite-latest"], apiVersion: "v1beta" }
+  };
+  store.sp_diag_logs_v1 = {
+    logs: [{ ts: T0 - 1000, stage: "render", emitStage: "render", currentTime: 10, shownCueIds: ["cueA"], resolveOutcomes: ["hit"] }]
+  };
+  const rExcl = await capture();
+
+  await test("74. excluded は live の有効除外だけ出し、期限切れと eligible 外は excludedStale に回す", () => {
+    assert.ok(
+      Array.isArray(rExcl.runtime.transientExclusions),
+      "transientExclusions が配列でない: " + JSON.stringify(rExcl.runtime.transientExclusions)
+    );
+    assert.deepStrictEqual(rExcl.runtime.excluded, [EX_ID], JSON.stringify(rExcl.runtime.excluded));
+    assert.ok(rExcl.runtime.excludedStale.indexOf("gemini-flash-lite-latest") >= 0, "期限切れが stale に無い");
+    assert.ok(rExcl.runtime.excludedStale.indexOf("gemini-3.8-flash-lite-tts") >= 0, "eligible 外が stale に無い");
+    assert.strictEqual(rExcl.runtime.excludedStale.length, 2, JSON.stringify(rExcl.runtime.excludedStale));
+    assert.strictEqual(rExcl.runtime.recoveryEtaMin, 1, "recoveryEtaMin=" + rExcl.runtime.recoveryEtaMin);
+  });
+
+  // ---- ケース25: 全候補が解除済み（⑲の実機状態）なら excluded は空・recoveryEtaMin は 0 ----
+  bg.setGeminiRuntimeForTests({
+    activeModelId: null,
+    excludedUntil: {},
+    unavailableModels: {},
+    geminiHalt: { active: false, reason: null, since: null, detail: null },
+    listCache: { at: Date.now(), availableIds: [EX_ID, "gemini-flash-lite-latest"], apiVersion: "v1beta" }
+  });
+  const rExcl2 = await capture();
+
+  await test("75. 解除済みなら excluded=[]・recoveryEtaMin=0（『除外中』の誤読を構造的に消す）", () => {
+    assert.deepStrictEqual(rExcl2.runtime.excluded, [], JSON.stringify(rExcl2.runtime.excluded));
+    assert.strictEqual(rExcl2.runtime.recoveryEtaMin, 0, "recoveryEtaMin=" + rExcl2.runtime.recoveryEtaMin);
+    assert.strictEqual(rExcl2.runtime.excludedStale.length, 3, JSON.stringify(rExcl2.runtime.excludedStale));
+  });
+
   console.log(`\n${passed} tests passed.`);
   process.exit(0);
 })().catch((e) => {
