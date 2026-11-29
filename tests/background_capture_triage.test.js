@@ -1377,9 +1377,81 @@ function baseRuntime(halt) {
     assert.strictEqual(rShort.diagFreshness.renderEntries, 0);
   });
 
+  // ---- ④ の which-gate（following の単方向条件が脱落原因か）----
+  const gateKey = "sp_cache_r11_" + encodeURIComponent("/ep/gate") + "_gemini_" +
+    encodeURIComponent("gemini-3.1-flash-lite") + "_kotera_ctx1";
+  const mkFp = (target, priors, followings) =>
+    "ctxp1:" + target + ":" + priors.map((p) => p + ":prior").join("|") +
+    (followings.length ? "|" + followings.map((f) => f + ":following").join("|") : "");
+  const storedLineDP = ["cue", "gate1", "40", "42", "Stan", "0", "ctxfp",
+    mkFp("gate1", ["pA", "pB"], ["f1", "f2"])].join(SEP);
+  const baseLineDP = ["cue", "gate1", "40", "42", "Stan", "0"].join(SEP);
+  const dispPartsDP = ["cue", "gate1", "40", "42", "Stan", "0", "ctxfp",
+    mkFp("gate1", ["pA", "pB"], ["f1"])];
+
+  store.sp_diag_logs_v1 = {
+    logs: Array.from({ length: 3 }, (unused, i) => ({
+      ts: Date.now() - (3 - i) * 1000, stage: "render", emitStage: "render", currentTime: 41 + i * 0.2,
+      shownCueIds: ["gate1"], translatedFlags: [false], resolveOutcomes: ["miss"], keyParts: [dispPartsDP]
+    }))
+  };
+  store[gateKey] = {
+    __format: "cue_v2", __revision: 11, __engine: "gemini", __model: "gemini-3.1-flash-lite",
+    lines: {
+      [storedLineDP]: { trans: "訳G", orig: "Line G" },
+      [baseLineDP]: { trans: "訳G", orig: "Line G", contextFingerprint: "", aliasOfFp: mkFp("gate1", ["pA", "pB"], ["f1", "f2"]) }
+    }
+  };
+  const rGate = await capture();
+
+  // ② stored ⊑ display のケースは ④ を通る（現行規則で救える）＝誤警告を出さない
+  const dispPartsSP = ["cue", "gate1", "40", "42", "Stan", "0", "ctxfp",
+    mkFp("gate1", ["pA", "pB"], ["f1", "f2"])];
+  store.sp_diag_logs_v1 = {
+    logs: Array.from({ length: 3 }, (unused, i) => ({
+      ts: Date.now() - (3 - i) * 1000, stage: "render", emitStage: "render", currentTime: 41 + i * 0.2,
+      shownCueIds: ["gate1"], translatedFlags: [false], resolveOutcomes: ["miss"], keyParts: [dispPartsSP]
+    }))
+  };
+  store[gateKey].lines = {
+    [["cue", "gate1", "40", "42", "Stan", "0", "ctxfp",
+      mkFp("gate1", ["pA", "pB"], ["f1"])].join(SEP)]: { trans: "訳G", orig: "Line G" },
+    [baseLineDP]: { trans: "訳G", orig: "Line G", contextFingerprint: "", aliasOfFp: "x" }
+  };
+  const rGateOk = await capture();
+
+  await test("65. following が display ⊑ stored なら ④ で落ちる（A案で救える候補）", () => {
+    const d = rGate.keyDiff.find((x) => x.cueId === "gate1");
+    assert.ok(d, "gate1 が keyDiff に無い（stuck 化していない？）");
+    assert.strictEqual(d.cause, "ctxfp_only", JSON.stringify(d));
+    assert.strictEqual(d.followingRelation, "display_prefix", JSON.stringify(d));
+    assert.strictEqual(d.driftBlockedByFollowing, true);
+    assert.strictEqual(d.hasBaseVariant, true);
+    assert.strictEqual(d.priorRatio, 1);
+    assert.strictEqual(rGate.keyDiffSummary.driftBlockedByFollowing, 1, JSON.stringify(rGate.keyDiffSummary));
+    assert.strictEqual(rGate.keyDiffSummary.followingCounts.display_prefix, 1, JSON.stringify(rGate.keyDiffSummary.followingCounts));
+    assert.ok(
+      rGate.notes.some((n) => String(n).indexOf("A案で救える候補") >= 0),
+      JSON.stringify(rGate.notes)
+    );
+  });
+
+  await test("66. following が stored ⊑ display なら ④ は通る（誤警告を出さない）", () => {
+    const d = rGateOk.keyDiff.find((x) => x.cueId === "gate1");
+    assert.ok(d, "gate2 群が keyDiff に無い");
+    assert.strictEqual(d.followingRelation, "stored_prefix", JSON.stringify(d));
+    assert.strictEqual(d.driftBlockedByFollowing, false);
+    assert.strictEqual(rGateOk.keyDiffSummary.driftBlockedByFollowing, 0, JSON.stringify(rGateOk.keyDiffSummary));
+    assert.ok(
+      !rGateOk.notes.some((n) => String(n).indexOf("A案で救える候補") >= 0),
+      "現行規則で救えるケースに警告が出た: " + JSON.stringify(rGateOk.notes)
+    );
+  });
+
+
+
+
   console.log(`\n${passed} tests passed.`);
-
-
   process.exit(0);
 })().catch((e) => {
   console.error(e);

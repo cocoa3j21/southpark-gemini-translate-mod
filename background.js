@@ -1895,6 +1895,30 @@ async function spgtCaptureSubtitleGap(opts) {
    * D 層へ広げ、さらに「対象件数」と「実際に比較できた件数」を分ける
    * ＝ 0 件（差が無い）と 比較不能（表示側にキーが無い）を混同しないため。
    */
+  /**
+   * ctxfp 文字列から prior / following の ID 列を取り出す（content.js の
+   * `splitCtxFingerprintLists` と同じ規則）。④ `isFingerprintWindowDrift`
+   * （`content.js:1854`）が following を **stored ⊑ display の単方向しか許さない**ため、
+   * そのゲートを SW 側で再現して「どの条件で落ちたか」を名指しする。
+   */
+  const fpLists = (parts) => {
+    const idx = Array.isArray(parts) ? parts.indexOf("ctxfp") : -1;
+    if (idx < 0 || idx + 1 >= parts.length) return null;
+    const seg = String(parts[idx + 1]).split(":");
+    if (seg.length < 3 || !/^ctxp\d+$/.test(seg[0])) return null;
+    const prior = [];
+    const following = [];
+    for (const row of seg.slice(2).join(":").split("|").filter(Boolean)) {
+      const cut = row.lastIndexOf(":");
+      const id = cut >= 0 ? row.slice(0, cut) : row;
+      const role = cut >= 0 ? row.slice(cut + 1) : "";
+      if (role === "following") following.push(id);
+      else prior.push(id);
+    }
+    return { prior, following };
+  };
+  const isIdListPrefixOf = (a, b) => a.length <= b.length && a.every((x, i) => b[i] === x);
+  const isIdListSuffixOf = (a, b) => a.length <= b.length && b.slice(b.length - a.length).join(",") === a.join(",");
   const KEYDIFF_LIMIT = typeof o.keyDiffLimit === "number" ? o.keyDiffLimit : 8;
   const keyDiffTargets = res.triage.filter(
     (r) => r.inCache && (stuckIdSet.has(r.cueId) || r.layer === LAYER_SAVED_NOT_SHOWN)
@@ -1971,6 +1995,37 @@ async function spgtCaptureSubtitleGap(opts) {
       }
       const matchesAnyStored = stored.some((v) => dispStr === v.parts.join("\x1e"));
       /**
+       * ④ の gate を SW 側で再現する。
+       * - followingRelation: equal / stored_prefix（現行規則で OK）/ display_prefix / stored_suffix / none
+       * - driftBlockedByFollowing: 現行の単方向条件では通らない（＝**A案で救える候補**）
+       * - hasBaseVariant: Fix 4a のベース別名が実在するか（無いなら④自体が引けない＝別原因）
+       */
+      let followingRelation = null;
+      let priorRatio = null;
+      let driftBlockedByFollowing = false;
+      try {
+        const A = fpLists(s0);
+        const B = fpLists(disp);
+        if (A && B) {
+          const denom = Math.max(A.prior.length, B.prior.length);
+          const common = A.prior.filter((x) => B.prior.includes(x));
+          priorRatio = denom === 0 ? 1 : Math.round((common.length / denom) * 100) / 100;
+          const sPref = isIdListPrefixOf(A.following, B.following);
+          const dPref = isIdListPrefixOf(B.following, A.following);
+          const sSuf = isIdListSuffixOf(A.following, B.following);
+          const dSuf = isIdListSuffixOf(B.following, A.following);
+          if (A.following.join(",") === B.following.join(",")) followingRelation = "equal";
+          else if (sPref && !dPref) followingRelation = "stored_prefix";
+          else if (dPref && !sPref) followingRelation = "display_prefix";
+          else if (sSuf && !dSuf) followingRelation = "stored_suffix";
+          else followingRelation = "none";
+          driftBlockedByFollowing = followingRelation !== "equal" && followingRelation !== "stored_prefix";
+        }
+      } catch (_e) {
+        /* 診断用の補助情報。失敗しても判定は止めない */
+      }
+      const hasBaseVariant = stored.some((v) => Array.isArray(v.parts) && v.parts.indexOf("ctxfp") < 0);
+      /**
        * 三点比較（①表示側のキー ②保存 lineKey ③どの桶か）を 1 語の原因に寄せる。
        * ③の桶キーは partsByCue が保持済み（`v.key`）なので、
        * 「訳はあるが別の桶にいた（桶の選び間違い）」と「キー形が違う」を分けられる。
@@ -1995,6 +2050,11 @@ async function spgtCaptureSubtitleGap(opts) {
         storedBucketKey: best && best.bucketKey ? best.bucketKey : null,
         /** 三点目の軸：その訳が「今読んでいる桶」に居るのか（居るなら描画側の問題） */
         storedBucketIsLive: !!(activeModelNow && best && best.model === activeModelNow),
+        /** ④ の which-gate 判定（A案の要否をここで決める） */
+        followingRelation,
+        driftBlockedByFollowing,
+        hasBaseVariant,
+        priorRatio,
         /** 表示側キーと完全一致する保存キーが有るか（有るなら桶選択側の問題） */
         matchesAnyStored,
         storedVariantCount: stored.length,
@@ -2019,6 +2079,14 @@ async function spgtCaptureSubtitleGap(opts) {
     truncated: res.keyDiffTruncated,
     checked: res.keyDiff.length,
     causeCounts: res.keyDiff.reduce((m, d) => ((m[d.cause] = (m[d.cause] || 0) + 1), m), {}),
+    /** ④ の which-gate: following の関係別と、A案（双方向化）で救える候補数 */
+    followingCounts: res.keyDiff.reduce(
+      (m, d) => ((m[d.followingRelation || "null"] = (m[d.followingRelation || "null"] || 0) + 1), m),
+      {}
+    ),
+    driftBlockedByFollowing: res.keyDiff.filter((d) => d.driftBlockedByFollowing).length,
+    /** 別名が実は無い（＝④ではなく保存側の問題）件数 */
+    missingBaseAlias: res.keyDiff.filter((d) => d.cause === "ctxfp_only" && !d.hasBaseVariant).length,
     exactMatch: res.keyDiff.filter((d) => d.matchesAnyStored).length,
     ctxfpOnly: res.keyDiff.filter(
       (d) => d.diffCount > 0 && d.diffIdx.length > 0 && d.diffIdx.every((x) => x.i >= 6)
@@ -2048,6 +2116,20 @@ async function spgtCaptureSubtitleGap(opts) {
     res.notes.push(
       "文脈指紋(ctxfp)のズレだけ " + res.keyDiffSummary.ctxfpOnly +
         " 件＝cue 窓の移動で同じ行が引けない（キー設計上の欠陥。桶・rebind・送信とは無関係）"
+    );
+  }
+  /** ④ のどのゲートで落ちたか（A案の要否を数値で決める） */
+  if (res.keyDiffSummary.driftBlockedByFollowing) {
+    res.notes.push(
+      "④ gate 内訳 " + JSON.stringify(res.keyDiffSummary.followingCounts) +
+      " ＝ following が stored_prefix / equal 以外が " + res.keyDiffSummary.driftBlockedByFollowing +
+      " 件（現行は stored ⊑ display の単方向のみ。**双方向化＝A案で救える候補**）"
+    );
+  }
+  if (res.keyDiffSummary.missingBaseAlias) {
+    res.notes.push(
+      "ctxfp ズレなのにベース別名（Fix 4a）が無い群が " + res.keyDiffSummary.missingBaseAlias +
+      " 件＝④は発火不能。保存側の別名書き込みが止まっている疑い（content.js 側の話）"
     );
   }
   if (res.keyDiffSummary.baseFieldDiff) {
