@@ -1614,6 +1614,41 @@ function baseRuntime(halt) {
   });
 
 
+    // 実測⑪ の形（300件中281件が render／最後の render は 155 秒前）を再現して誤判定を固定する
+  const stale300 = [];
+  for (let i = 0; i < 300; i++) {
+    const isRender = i < 281;
+    stale300.push({
+      ts: Date.now() - 155000 - (300 - i) * 100,
+      stage: isRender ? "render" : "batch-send",
+      emitStage: isRender ? "render" : "batch-send",
+      currentTime: 300 + i * 0.01,
+      shownCueIds: isRender ? ["s" + i] : undefined,
+      translatedFlags: isRender ? [true] : undefined,
+      resolveOutcomes: isRender ? ["hit"] : undefined,
+      keyParts: isRender ? [["cue", "s" + i, "1", "2", "", "0"]] : undefined,
+      cueCount: isRender ? undefined : 20
+    });
+  }
+  store.sp_diag = true;
+  store.sp_diag_logs_v1 = { logs: stale300 };
+  const rStale300 = await capture();
+
+  await test("72. 上限未满でも render 占有は high（実測⑪の偽 low を再現させない）", () => {
+    assert.strictEqual(rStale300.diagFreshness.logCount, 300);
+    assert.strictEqual(rStale300.diagFreshness.renderSharePct, 93.7, JSON.stringify(rStale300.diagFreshness));
+    assert.strictEqual(rStale300.diagFreshness.evictionRisk, "high",
+      "占有しているのに low（旧式は 1500 張付を要求して誤判定した）: " + JSON.stringify(rStale300.diagFreshness));
+    assert.ok(
+      rStale300.notes.some((n) => String(n).indexOf("件のうち render が 93.7% を占有") >= 0),
+      JSON.stringify(rStale300.notes.slice(-3))
+    );
+    /** suspect（render_stale）と evictionRisk は独立して立つ */
+    assert.strictEqual(rStale300.diagFreshness.suspect, "render_stale");
+    assert.strictEqual(rStale300.diagFreshness.lastRenderAgeSec >= 120, true);
+  });
+
+
   console.log(`\n${passed} tests passed.`);
   process.exit(0);
 })().catch((e) => {

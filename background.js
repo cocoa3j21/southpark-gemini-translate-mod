@@ -916,7 +916,13 @@ async function spgtCaptureSubtitleGap(opts) {
     renderEntries: renderLogs.length,
     /** render がリングを占有していると、cache-load / batch-send 等は数秒で押し出されて消える */
     renderSharePct: logs.length ? Math.round((renderLogs.length / logs.length) * 1000) / 10 : null,
-    evictionRisk: logs.length >= 1500 && renderLogs.length / Math.max(1, logs.length) > 0.8 ? "high" : "low",
+    /**
+     * 実測⑪（2026-11-29）で **上限 1500 に張り付いていなくても占有は起きる** と判明した
+     * （`logCount:300 / render 281 = 93.7%`、`lastRenderAgeSec:155`）。
+     * 件数上限に達した時だけ warns する式だと、間引き直後のリングで偽の low を出す。
+     * → 判定は**占有率**基準にし、少数窓での誤検出だけ 200 件下限で避ける。
+     */
+    evictionRisk: logs.length >= 200 && renderLogs.length / Math.max(1, logs.length) > 0.8 ? "high" : "low",
     lastRenderAgeSec: renderLogs.length
       ? Math.max(0, Math.round((nowMs - (Number(renderLogs[renderLogs.length - 1].ts) || 0)) / 1000))
       : null,
@@ -929,9 +935,10 @@ async function spgtCaptureSubtitleGap(opts) {
    */
   if (res.diagFreshness.evictionRisk === "high") {
     res.notes.push(
-      "diag ログが上限張り付き（" + logs.length + " 件）で render が " + res.diagFreshness.renderSharePct +
-      "% を占有 → **cache-load / batch-send / cache-rebind は未発火ではなく押し出された可能性**。" +
-      "それらを見たい場合は発生の数秒以内に capture する（`LOAD` 空を『復経ゼロ』と読まない）"
+      "diag ログ " + logs.length + " 件のうち render が " + res.diagFreshness.renderSharePct +
+      "% を占有 → **cache-load / batch-accept / cache-token は未発火ではなく押し出された可能性**。" +
+      "それらを見たい場合は発生の数秒以内に capture するか、`spgtTrimDiagLogs` で間引く" +
+      "（`LOAD` 空を『復経ゼロ』と読まない）"
     );
   }
   if (!res.diagEnabled) {
