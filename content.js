@@ -2,7 +2,19 @@
 
 // 診断ログの保持件数。500 件だと render / render-empty が多く、
 // throughput（送信レートの観測）に必要な時間窓が 1〜2 分しか確保できなかった。
+// 実測 2026-11-29: render がリングの 97.5% を占有し cache-load / batch-accept / cache-token を
+// 数秒で追放していた（`diagFreshness.evictionRisk=high`）。原因は件数上限ではなく
+// **render の発火頻度**なので、下に間引きを入れて 1500 のまま維持する
+// （上限を上げると diag が 1.2 MB 超からさらに膨らみ、桶＝訳の容量を圧迫する）。
 const SP_DIAG_MAX_ENTRIES = 1500;
+/**
+ * render diag の最小発火間隔。
+ * shownCueIds / 解決結果など**判定に効く部分**が変わったら即発火し、
+ * 同じ状態の続き（currentTime だけが動くケース）はこの間隔で 1 件に絞る。
+ * SW 側の stuck 検出は render サンプル 3 件以上（`background.js:1704`）なので、
+ * 8 秒以上付かない cue は確実に 3 サンプル集まる（＝検出能力は落とさない）。
+ */
+const RENDER_DIAG_MIN_INTERVAL_MS = 2500;
 
 async function spDiagContentLog(stage, data = {}) {
   try {
@@ -645,7 +657,9 @@ async function spDiagContentLog(stage, data = {}) {
   const diagResponses = new Map();
   const diagLogged = new Set();
   let diagStorageEnabled = false;
-  let lastRenderDiagSnapshot = null;
+  /** render diag の間引き状態（payload 全文でなく判定_SIG_で比べる） */
+  let lastRenderDiagSignature = "";
+  let lastRenderDiagAt = 0;
   let lastRenderEmptyDiagSnapshot = null;
   /**
    * untranslated-report の自動送出間隔（diag 時のみ）。
@@ -4916,9 +4930,23 @@ async function spDiagContentLog(stage, data = {}) {
         }, userSettings.style)
       ).split("\u001e"))
     };
-    const snap = JSON.stringify(payload);
-    if (snap === lastRenderDiagSnapshot) return;
-    lastRenderDiagSnapshot = snap;
+    /**
+     * 間引きの判定は payload 全文ではなく「見ている側が変わったか」で行う。
+     * currentTime だけが進む毎フレーム発火がリングを占有していた原因（実測⑩: render 97.5%）。
+     */
+    const signature = [
+      (payload.shownCueIds || []).join(","),
+      (payload.translatedFlags || []).join(","),
+      (payload.resolveOutcomes || []).join(","),
+      (payload.displayResolveSources || []).join(",")
+    ].join("|");
+    const nowMs = Date.now();
+    if (signature === lastRenderDiagSignature &&
+        nowMs - lastRenderDiagAt < RENDER_DIAG_MIN_INTERVAL_MS) {
+      return;
+    }
+    lastRenderDiagSignature = signature;
+    lastRenderDiagAt = nowMs;
     spDiagContentEmit("render", payload);
   }
 
@@ -5680,7 +5708,8 @@ async function spDiagContentLog(stage, data = {}) {
         diagCacheKeys.clear();
         diagResponses.clear();
         diagLogged.clear();
-        lastRenderDiagSnapshot = null;
+        lastRenderDiagSignature = "";
+        lastRenderDiagAt = 0;
         lastRenderEmptyDiagSnapshot = null;
         lastSubtitleRenderSignature = "";
         attachedVideoIds.clear();

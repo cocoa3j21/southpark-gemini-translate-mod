@@ -1582,6 +1582,38 @@ function baseRuntime(halt) {
   });
 
 
+    // 境界: リングが満杯でも render 占有率が8割以下なら high にしない（誤申告の防止）
+  const mixed = [];
+  for (let i = 0; i < 1500; i++) {
+    const isRender = i % 10 < 6; // 60%
+    mixed.push({
+      ts: Date.now() - (1500 - i) * 5,
+      stage: isRender ? "render" : "batch-accept",
+      emitStage: isRender ? "render" : "batch-accept",
+      currentTime: 10 + i * 0.01,
+      shownCueIds: isRender ? ["m" + i] : undefined,
+      translatedFlags: isRender ? [true] : undefined,
+      resolveOutcomes: isRender ? ["hit"] : undefined,
+      keyParts: isRender ? [["cue", "m" + i, "1", "2", "", "0"]] : undefined,
+      acceptKey: isRender ? undefined : "a" + i
+    });
+  }
+  store.sp_diag = true;
+  store.sp_diag_logs_v1 = { logs: mixed };
+  const rMixed = await capture();
+
+  await test("71. リング満杯でも render 6割なら evictionRisk=low（誤申告しない）", () => {
+    assert.strictEqual(rMixed.diagFreshness.logCount, 1500);
+    assert.ok(rMixed.diagFreshness.renderSharePct > 55 && rMixed.diagFreshness.renderSharePct < 65,
+      "renderSharePct 不正: " + rMixed.diagFreshness.renderSharePct);
+    assert.strictEqual(rMixed.diagFreshness.evictionRisk, "low", JSON.stringify(rMixed.diagFreshness));
+    assert.ok(
+      !rMixed.notes.some((n) => String(n).indexOf("押し出された可能性") >= 0),
+      "low のくせに追放警告が出た: " + JSON.stringify(rMixed.notes.slice(-3))
+    );
+  });
+
+
   console.log(`\n${passed} tests passed.`);
   process.exit(0);
 })().catch((e) => {
