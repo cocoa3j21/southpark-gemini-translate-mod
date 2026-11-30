@@ -84,6 +84,12 @@ console.log("removed", kill.length, "usedPct", Math.round((await chrome.storage.
 
 > **注意**: `chrome.storage.local` は**ブラウザ拡張の API**。エージェントのシェルからは実行できない（Cline は実行不可・ユーザーがコンソールで実行する運用）。
 
+**ストレージ実体（2026-11-30 特定・読み取りのみ）**
+```
+C:\Users\Tatitle\AppData\Local\Google\Chrome\User Data\Default\Local Extension Settings\agaiiildjcknbpmbbenfhmkfdmpddooe
+```
+（`sp_cache_r` / `ctxp` の出現で同一性確認。LevelDB はブロック圧縮のため、**alias 分の実容量はコンソールの `getBytesInUse` 差分でしか測れない**）
+
 ## 6. 検証
 
 ```powershell
