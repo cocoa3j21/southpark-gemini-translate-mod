@@ -41,6 +41,10 @@
   - `spgtTrimDiagLogs({apply:true, dropCapture:true})` = 719 → 600 件 / **74 KiB** 解放
   - **部分 E1**（非保護 5 話 `gid3ua/2znij2/yf32xo/me0b40/rd6zxu` の alias のみ削除）＝**2,378 件 / 1,468 KiB** → **77.0%**
   - 再生中の `aba4sz` は `location.pathname` から**自動保護**（訳を保持）。`saveFailures 0` / `stuck 0` / `orphans 0`
+- **2026-11-30: リロード後の再 capture で収束を確認（容量 90% 超過の件は完結）**
+  - `triage {}` / `stuck 0` / `saveFailures 0` / `keyDiff.targeted 0`、`usedPct 79.1%`
+  - **`batch-accept` ステージが初観測**（`contentStagesMissing: []`）。§73 の D 層 10 件は**旧 content.js の診断形式差**で実欠落ではなかったと確定
+  - NOTES も「**この採取では字幕は最終的に全て付いています**」と明言
 - **2026-11-29: N1 第1弾**（`965b1a6`）＝ `Terrance → テレンス` / `Phillip → フィリップ` / `Satan → サタン` / コンビ名を採用。
 - **2026-11-29: P1 / F3**（待機時間の整理・診断フィルタ）＝ push 済み。
 
@@ -124,3 +128,5 @@ node tests/character_name_fixed_vocabulary.test.js   # 辞書 13 テスト
 - **`TRANSLATION_REVISION`**: 辞書追加では上げない（テスト #10）。
 - **実在人物の固有名**: 辞書に入れない（テスト #9 が `Streisand`/`ストライサンド`/`Tom Cruise` 等を検出して落とす）。
 - **Loading 中のレイアウト（`style.css` の `body.is-loading` 系）**: ワークスペース全体の絶対禁止ルール。
+- **content.js を更新した後は動画タブを F5 リロードする**: 旧 content.js のままだと `render` に `keyParts` が無く、
+  KEYDIFF が「比較 0 件」になり **D 層が実欠落に見える誤判定**を起こす（§73・§74 で実証）。
