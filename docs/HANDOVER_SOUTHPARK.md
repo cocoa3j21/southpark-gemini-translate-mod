@@ -43,7 +43,7 @@
 | # | 項目 | 状態 | 再開条件・注意 |
 |---|---|---|---|
 | 1 | **D: ctxfp 部分列一致の設計** | **設計完了**（`local-analysis/CTXFP_SUBSEQUENCE_DESIGN.md`・165 行）／**実装は条件付き見送り推奨** | 実測頻度 1 件/55,765 秒。`ctxfp_only` が「同一話 2 件以上」or「1 再生 3 件以上」で着手。着手時も**フラグ既定 off**・`subseqReuse` 計測・`REVISION` 据え置き |
-| 2 | **E: alias 廃止の設計（-3.1 MB → 約 56%）** | 保留（別サイクル） | **Fix 4a のベースキー別名を失う**ため、D と同時評価が安全。単独実施は「字幕が落ちる」再導入リスク |
+| 2 | **E: alias 廃止の設計（-3.1 MB → 約 56%）** | **設計完了**（`local-analysis/CACHE_ALIAS_ABOLITION_DESIGN.md`）／**E2（軽量化）を推奨** | **D と同時評価**。D を残すなら **E1（完全廃止）は選べない**（D の実装場所が消える）。E1 は `cueMap-alias` 発現 0 件の実測が前提。`-3.1 MB` は**見積り**＝実測コマンドを設計に同梱 |
 | 3 | **`Terrance Mephesto → タランス・メフィスト`** | **保留（ユーザー判断）** | 既存 `Terrance → テレンス` と衝突。長い形での追加は別サイクル。現状は未対処＝誤訳リスクを許容 |
 | 4 | **`bucketOrphans` / `inActiveBucket` の path 対応** | 保留（別差分） | 現状は桶キー由来の表示で、path 解決は未対応 |
 | 5 | **`D_保存済みで未描画` の残 1 件**（`ctxfp_only` / cueId `9723328878…`） | **容認** | 窓スライド型。C 案でも A 案でも救えない。再翻訳で自然回復するため欠落として容認 |
@@ -54,9 +54,10 @@
 
 1. **C は push 済み**（`6f1aa84`・`origin/main` 一致）。本ファイルの更新分は**次の push 指示**で送る。
 2. **D は設計完了**（`CTXFP_SUBSEQUENCE_DESIGN.md`）。**実装は条件付き見送り**＝`ctxfp_only` の週次観測が前提。
-3. **E（alias 廃止）の設計判断**が次。D の結論（部分列でも救えない帯域が残る）を踏まえ、**D と同時評価**する。
-4. **容量**: 86.2%。**90% 超で `spgtPruneStaleBuckets`（dry-run → apply）を再判断**。恒久策は E。
-5. **辞書の追加裏取り**: 出典（Wikipedia JA / Fandom ja）で表記が確認できたものだけ adopted。
+3. **E は設計完了**（`CACHE_ALIAS_ABOLITION_DESIGN.md`）。**実施するなら E2（軽量化）を D とセット**で。**E1 は D を捨てる判断とセット**でのみ。
+4. **D/E の実施判断は「容量が 90% 超で prune しても戻らない」とき**。現状 86.2% は安全圏のため急がない。
+5. **容量**: 86.2%。**90% 超で `spgtPruneStaleBuckets`（dry-run → apply）を再判断**。
+6. **辞書の追加裏取り**: 出典（Wikipedia JA / Fandom ja）で表記が確認できたものだけ adopted。
 
 ## 5. 運用（ブラウザコンソール・拡張のサービスワーカー）
 
@@ -100,6 +101,7 @@ node tests/character_name_fixed_vocabulary.test.js   # 辞書 13 テスト
 | `local-analysis/CAPTURE_SUBTITLE_GAP.md` | **git 管理外** | 実測ログの正本（§59〜§63 が直近） |
 | `local-analysis/CTXFP_REUSE_DESIGN.md` | **git 管理外** | ctxfp 再利用の設計と §10 の否定的結論 |
 | `local-analysis/CTXFP_SUBSEQUENCE_DESIGN.md` | **git 管理外** | **D 案の設計**（部分列一致・リスク評価・条件付き見送り推奨） |
+| `local-analysis/CACHE_ALIAS_ABOLITION_DESIGN.md` | **git 管理外** | **E 案の設計**（alias 廃止/軽量化・D との同時評価マトリクス・E2 推奨） |
 | `local-analysis/PRUNE_APPLY_RUNBOOK.md` | **git 管理外** | prune の適用手順 |
 | `local-analysis/STYLE_DVD_AND_DEFAULTS.md` | **git 管理外** | スタイル（DVD/kotera/plain/simple）の既定 |
 | `docs/HANDOVER_SOUTHPARK.md`（本ファイル） | git | 状態・保留・次の一手 |
