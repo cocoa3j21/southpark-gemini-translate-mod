@@ -3,7 +3,7 @@ title: "South Park 公式サイトの字幕を Gemini / DeepL で日本語化す
 emoji: "🛠️"
 type: "tech"
 topics: ["chrome-extension", "gemini", "deepl", "javascript", "字幕"]
-published: false
+published: true
 ---
 
 ## はじめに
