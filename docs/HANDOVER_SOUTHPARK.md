@@ -1,7 +1,7 @@
 # SOUTH PARK 字幕翻訳 MOD — 引き継ぎ（HANDOVER）
 
 > **対象**: `D:/Workspace/browser/chromium_crx/southpark-gemini-translate-mod`
-> **最終更新**: 2026-11-30 / **HEAD `1e8963e`**（`origin/main` と一致・ahead 0 / behind 0）/ ブランチ `main`
+> **最終更新**: 2026-11-30 / **HEAD `e66cbbb`**（`origin/main` と一致・push 済み）/ ブランチ `main`
 > **書式**: 他プロジェクトの HANDOVER（`# 完了タスク` / `# 進行中タスク` の箇条書き）に合わせ、現状数値・保留・次の一手を 1 枚に集約。
 > **記録の正本**: 実測ログは `local-analysis/CAPTURE_SUBTITLE_GAP.md`（**git 管理外**・`.gitignore:36`）、設計は `local-analysis/CTXFP_REUSE_DESIGN.md`。
 
