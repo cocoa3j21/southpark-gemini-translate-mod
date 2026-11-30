@@ -1,0 +1,26 @@
+/** dist/ に含める配布ファイルの許可リスト（build / verify で共用） */
+export const DIST_FILES = [
+  "manifest.json",
+  "background.js",
+  "content.js",
+  "content.css",
+  "popup.html",
+  "popup.js",
+  "gemini_model_selector.js",
+  "gemini_send_pace.js",
+  "gemini_standard_model.js",
+  "translation_revision.js",
+  "batch_response_contract.js",
+  "context_translation_plan.js",
+  "translation_lookup_key.js",
+  "bracket_speaker.js",
+  "character_name_glossary.js",
+  "vocal_stage_display.js",
+  "deepl_client.js",
+  "gemini_safety_recovery.js",
+  "static/icon16.png",
+  "static/icon32.png",
+  "static/icon48.png",
+  "static/icon128.png",
+  "README.md"
+];

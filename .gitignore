@@ -37,3 +37,7 @@ local-analysis/
 
 # rollback recovery staging (kept on disk, archived to Y:/)
 recovery_staging_*/
+
+# === 配布成果物 ===
+release/
+keys/
