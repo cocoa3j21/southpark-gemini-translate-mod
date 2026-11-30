@@ -3276,6 +3276,14 @@ async function spDiagContentLog(stage, data = {}) {
       }
       /** 桶キーと payload のメタを一致させるため、**送信時の値（saveCtx）**で書く */
       const sessionForSave = saveCtx;
+      /**
+       * try 内の `const`/`let` は **catch から参照できない**。
+       * 以前は catch で `key`/`merged` を直接使っていたため `ReferenceError: key is not defined` になり、
+       * 保存失敗の報告（noteCacheSaveFailure）自体が落ちて `cache-save-fail` が emit されなかった
+       * （＝capture の cacheSaveFailures が常に空に見える）。報告用の値を外側へ退避する。
+       */
+      const keyForDiag = saveCtx && saveCtx.cacheKey ? saveCtx.cacheKey : null;
+      let mergedForDiag = null;
       try {
         const key = saveCtx.cacheKey;
         const existingData = await chrome.storage.local.get(key);
@@ -3351,9 +3359,10 @@ async function spDiagContentLog(stage, data = {}) {
           lines: { ...pruned.lines, ...newLines }
         };
         merged = spCache.attachCacheMetadata(merged, sessionForSave);
+        mergedForDiag = merged;
         await chrome.storage.local.set({ [key]: merged });
       } catch (e) {
-        noteCacheSaveFailure(key, merged, e);
+        noteCacheSaveFailure(keyForDiag, mergedForDiag, e);
         console.warn("[SouthPark-AI] Cache save warning:", e);
       }
     }, 1000);

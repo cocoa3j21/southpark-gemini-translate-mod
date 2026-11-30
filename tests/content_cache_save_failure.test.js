@@ -265,6 +265,52 @@ function fresh() {
     assert.ok(r.notes.some((n) => String(n).indexOf("桶合計 1 個") >= 0), JSON.stringify(r.notes));
   });
 
+  // 実測 2026-11-30: catch 節が try 内の `const key` / `let merged` を直接参照していたため
+  // `ReferenceError: key is not defined` になり、保存失敗の報告（cache-save-fail）自体が落ちていた。
+  // 修正後は keyForDiag / mergedForDiag を外側で参照するので、報告が残る。
+  await test("10. 保存の catch で ReferenceError を出さず cache-save-fail が残る（key/merged のスコープ）", async () => {
+    const session = setupForSave();
+    const bucketKey = session.cacheKey;
+    assert.ok(bucketKey, "session.cacheKey が無い");
+    const origSet = chrome.storage.local.set;
+    const warns = [];
+    const origWarn = console.warn;
+    console.warn = (...a) => { warns.push(a.map((x) => String(x)).join(" ")); };
+    // 桶キーへの保存だけ失敗させる（診断ログの書き込みは通す＝emit を観測できるようにする）
+    chrome.storage.local.set = async (obj) => {
+      const keys = Object.keys(obj || {});
+      if (keys.some((k) => k.indexOf("sp_cache_r") === 0)) {
+        const err = new Error("Object too large?");
+        err.name = "QuotaBytesQuotaExceededError";
+        throw err;
+      }
+      return origSet(obj);
+    };
+    try {
+      content.scheduleSaveEpisodeCache(session);
+      await wait(1250);
+    } finally {
+      chrome.storage.local.set = origSet;
+      console.warn = origWarn;
+    }
+    const logs = (store.sp_diag_logs_v1 && store.sp_diag_logs_v1.logs) || [];
+    const fail = logs.filter((e) => e.emitStage === "cache-save-fail");
+    assert.strictEqual(
+      fail.length, 1,
+      "cache-save-fail が emit されていない（catch で落ちている疑い）: " + JSON.stringify(logs.map((e) => e.emitStage))
+    );
+    assert.strictEqual(fail[0].quotaExceeded, true, JSON.stringify(fail[0]));
+    assert.ok(String(fail[0].key || "").indexOf("sp_cache_r11") >= 0, "key が報告されていない: " + JSON.stringify(fail[0]));
+    assert.ok(fail[0].lines >= 1, "merged が報告されていない（lines）: " + JSON.stringify(fail[0]));
+    assert.ok(fail[0].bytes > 0, "merged が報告されていない（bytes）: " + JSON.stringify(fail[0]));
+    assert.ok(
+      !warns.some((m) => m.indexOf("ReferenceError") >= 0 || m.indexOf("key is not defined") >= 0),
+      "catch 内で ReferenceError が出ている: " + JSON.stringify(warns)
+    );
+    assert.strictEqual(content._getState().cacheSaveFailureCount, 1, "失敗カウントが増えていない");
+    assert.strictEqual(store[bucketKey], undefined, "失敗したのに桶が書かれている");
+  });
+
   console.log(`\n${passed} tests passed.`);
   process.exit(0);
 })().catch((e) => {
