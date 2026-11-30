@@ -251,11 +251,11 @@
       <div class="radio-group">
         <label>
           <input type="radio" name="engine" value="gemini" checked>
-          <span>Gemini AI (推奨)</span>
+          <span>Gemini</span>
         </label>
         <label>
           <input type="radio" name="engine" value="deepl">
-          <span>DeepL API</span>
+          <span>DeepL</span>
         </label>
       </div>
     </div>
@@ -280,38 +280,32 @@
     <!-- DeepL 設定エリア -->
     <div id="deepl_section" class="card engine-section">
       <div class="form-group">
-        <label>DeepL API プラン</label>
+        <label>DeepL プラン</label>
         <div class="radio-group">
           <label>
             <input type="radio" name="deepl_type" value="free" checked>
-            <span>API Free（api-free.deepl.com）</span>
+            <span>Free</span>
           </label>
           <label>
             <input type="radio" name="deepl_type" value="pro">
-            <span>API Pro（api.deepl.com）</span>
+            <span>Pro</span>
           </label>
         </div>
       </div>
       <div class="form-group" style="margin-bottom: 0;">
         <label for="deepl_auth">DeepL API キー</label>
-        <input type="password" id="deepl_auth" placeholder="キー本体のみ" autocomplete="off">
-        <p class="sub-label" style="margin-top:6px;line-height:1.4;color:var(--text-muted);">
-          キー文字列だけを入力してください。<code>Authorization:</code> や <code>DeepL-Auth-Key</code> は不要です。
-          ヘッダー全文を貼った場合はキー部分だけが保存されます（形式が不正なときはエラー表示）。
-        </p>
+        <input type="password" id="deepl_auth" placeholder="APIキー" autocomplete="off">
       </div>
     </div>
 
-    <!-- 翻訳スタイル（ペルソナ） -->
+    <!-- 翻訳スタイル -->
     <div class="form-group">
-      <label for="style">サウスパーク翻訳スタイル</label>
+      <label for="style">翻訳スタイル</label>
       <select id="style">
-        <option value="simple" selected>✨ シンプル日本語字幕（通常・推奨）</option>
-        <option value="kotera">🇯🇵 小寺陽子・桑原あつし節（実験・キャラ再現）</option>
-        <option value="extreme">🔥 超過激・無修正ネットスラングモード</option>
-        <option value="literal">📖 直訳・英語学習重視モード</option>
+        <option value="kotera" selected>原作風</option>
+        <option value="simple">直訳</option>
       </select>
-      <span class="sub-label">内部値 kotera。Gemini 向けキャラ口調・固有名詞表（simple / extreme / literal とは別プロンプト）</span>
+      <span class="sub-label">「原作風」は、従来の日本語吹替・字幕の雰囲気を意識した訳です。</span>
     </div>
 
     <!-- 字幕表示形式 & フォントサイズ (2カラム) -->
@@ -343,14 +337,6 @@
       <span class="sub-label">※OFF推奨：画面のチラつきを防ぎ静かに字幕を先読みします</span>
     </div>
 
-    <div class="form-group">
-      <label style="display: flex; align-items: center; gap: 8px; font-weight: normal; cursor: pointer;">
-        <input type="checkbox" id="prefetch_poll_enabled">
-        <span>先読みポーリング（3秒ごと・API消費大）</span>
-      </label>
-      <span class="sub-label">※既定OFF。OFFでも字幕 cue 変更・再生時は翻訳します（枠節約）</span>
-    </div>
-
     <!-- ケニーのセリフマスク。話者として判定できた発話をすべて対象にする -->
     <div class="form-group">
       <label style="display: flex; align-items: center; gap: 8px; font-weight: normal; cursor: pointer;">
@@ -360,13 +346,56 @@
       <span class="sub-label">話者としてケニーと判定できた発話は、すべて「(もごもご…)」と表示します。判定できない発話はマスクしません。表示だけの処理で、保存済みの翻訳は変えません。</span>
     </div>
 
-  <div class="form-group">
-      <label style="display: flex; align-items: center; gap: 8px; font-weight: normal; cursor: pointer;">
-        <input type="checkbox" id="context_translation_enabled">
-        <span>文脈翻訳を試験的に使う（参照のみの前後文脈）</span>
-      </label>
-      <span class="sub-label">初期はOFF。ONにすると対象 cue のみ訳し、前後の原文はプロンプトに参照として渡します。ON/OFFでキャッシュは分離されます。</span>
-    </div>
+    <!-- 詳細設定（既定値は変更しない） -->
+    <details class="card" style="margin-bottom: 10px;">
+      <summary style="cursor: pointer; font-weight: 600; font-size: 11.5px;">詳細設定</summary>
+
+      <div class="form-group" style="margin-top: 10px;">
+        <label style="display: flex; align-items: center; gap: 8px; font-weight: normal; cursor: pointer;">
+          <input type="checkbox" id="prefetch_poll_enabled">
+          <span>先読みポーリング（3秒ごと・API消費大）</span>
+        </label>
+        <span class="sub-label">※既定OFF。OFFでも字幕 cue 変更・再生時は翻訳します（枠節約）</span>
+      </div>
+
+      <div class="form-group" style="margin-bottom: 0;">
+        <label style="display: flex; align-items: center; gap: 8px; font-weight: normal; cursor: pointer;">
+          <input type="checkbox" id="context_translation_enabled">
+          <span>文脈翻訳を試験的に使う（参照のみの前後文脈）</span>
+        </label>
+        <span class="sub-label">初期はOFF。ONにすると対象 cue のみ訳し、前後の原文はプロンプトに参照として渡します。ON/OFFでキャッシュは分離されます。</span>
+      </div>
+    </details>
+
+    <!-- キャッシュ整理 -->
+    <details class="card" style="margin-bottom: 10px;">
+      <summary style="cursor: pointer; font-weight: 600; font-size: 11.5px;">キャッシュ整理</summary>
+
+      <div class="form-group">
+        <label>キャッシュ形式</label>
+        <div class="radio-group">
+          <label><input type="radio" name="cacheBaseAlias" value="full" checked> 標準</label>
+          <label><input type="radio" name="cacheBaseAlias" value="slim"> 軽量</label>
+        </div>
+      </div>
+
+      <div class="form-group" style="margin-bottom: 6px;">
+        <label style="display: flex; align-items: center; gap: 8px; font-weight: normal; cursor: pointer;">
+          <input type="checkbox" id="cacheAliasAutoGc" checked>
+          <span>視聴済みの話を自動整理する</span>
+        </label>
+      </div>
+
+      <div class="sub-label">使用率: <span id="usagePct">—</span></div>
+
+      <div class="sub-label" style="margin-top: 4px;">
+        保存エラー: <span id="saveFailuresCount">なし</span>
+        <details id="saveFailuresDetails" style="display: none; margin-top: 4px;">
+          <summary class="link-external" style="cursor: pointer;">詳細を表示</summary>
+          <div id="saveFailuresDetail" style="margin-top: 4px;"></div>
+        </details>
+      </div>
+    </details>
 
     <!-- ボタングループ -->
     <div class="button-row">
@@ -382,43 +411,6 @@
     </div>
 
   </form>
-
-  <!-- キャッシュ整理（E2・自動整理） -->
-  <div class="card engine-section active">
-    <h3>キャッシュ整理（E2・自動整理）</h3>
-    <div class="form-group">
-      <label for="cacheBaseAlias">エイリアス保存形式</label>
-      <div class="radio-group">
-        <label><input type="radio" name="cacheBaseAlias" value="full" checked> full（既定）</label>
-        <label><input type="radio" name="cacheBaseAlias" value="slim"> slim（軽量化）</label>
-      </div>
-    </div>
-
-    <div class="form-group">
-      <label for="cacheAliasAutoGc">見終わった話の alias を自動整理する</label>
-      <label><input type="checkbox" id="cacheAliasAutoGc" checked> on</label>
-    </div>
-
-    <div class="form-group">
-      <label for="aliasGcRatio">自動整理発火閾値（usedPct >）</label>
-      <input type="number" id="aliasGcRatio" min="0" max="100" step="1" value="85">
-    </div>
-
-    <div class="form-group">
-      <label for="usagePct">使用率（%）</label>
-      <span id="usagePct"></span>
-    </div>
-
-    <div class="form-group">
-      <label for="bucketCount">桶数</label>
-      <span id="bucketCount"></span>
-    </div>
-
-    <div class="form-group">
-      <label for="saveFailuresCount">saveFailures（最近5件）</label>
-      <span id="saveFailuresCount"></span>
-    </div>
-  </div>
 
   <script src="gemini_model_selector.js"></script>
   <script src="gemini_standard_model.js"></script>

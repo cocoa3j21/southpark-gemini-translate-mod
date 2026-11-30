@@ -35,10 +35,12 @@ function koteraSystemSlice() {
 
 console.log("=== Translation Prompt Quality (offline) ===\n");
 
-test("1. UI kotera 表示と内部 style=kotera が対応（凍結表記を廃止）", () => {
+test("1. UI kotera 表示と内部 style=kotera が対応（実在人物名を出さない）", () => {
   const html = fs.readFileSync(path.join(__dirname, "../popup.html"), "utf8");
   assert.ok(html.includes('value="kotera"'));
-  assert.ok(html.includes("桑原あつし"));
+  assert.ok(html.includes("原作風"));
+  assert.ok(!html.includes("小寺"));
+  assert.ok(!html.includes("桑原"));
   assert.ok(!html.includes("凍結"));
 });
 

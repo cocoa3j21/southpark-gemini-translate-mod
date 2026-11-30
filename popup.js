@@ -67,7 +67,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     "engine", "gemini_key", "deepl_auth", "deepl_type",
     "style", "display_mode", "font_size", "show_notifications", "mask_kenny_mumble",
     "context_translation_enabled", "prefetch_poll_enabled",
-    "cacheBaseAlias", "cacheAliasAutoGc", "aliasGcRatio"
+    "cacheBaseAlias", "cacheAliasAutoGc"
   ]);
 
   if (data.engine) {
@@ -97,7 +97,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (radio) radio.checked = true;
   }
   document.getElementById("cacheAliasAutoGc").checked = data.cacheAliasAutoGc !== false;
-  document.getElementById("aliasGcRatio").value = Math.round(((data.aliasGcRatio ?? 0.85) * 100));
   updateEngineVisibility();
 
   form.querySelectorAll('input[name="engine"]').forEach(radio => {
@@ -158,11 +157,10 @@ document.addEventListener("DOMContentLoaded", async () => {
       context_translation_enabled: contextTranslationEnabled,
       prefetch_poll_enabled: prefetchPollEnabled,
       cacheBaseAlias: document.querySelector('input[name="cacheBaseAlias"]:checked').value,
-      cacheAliasAutoGc: document.getElementById("cacheAliasAutoGc").checked,
-      aliasGcRatio: document.getElementById("aliasGcRatio").value ? Number(document.getElementById("aliasGcRatio").value) / 100 : 0.85
+      cacheAliasAutoGc: document.getElementById("cacheAliasAutoGc").checked
     });
 
-    showStatus("設定を保存しました！動画ページを更新すると反映されます。", "success");
+    showStatus("設定を保存しました。", "success");
 
     await refreshCacheSummary();
   });
@@ -172,7 +170,6 @@ document.addEventListener("DOMContentLoaded", async () => {
       const res = await chrome.runtime.sendMessage({ type: "GET_CACHE_SUMMARY" });
       if (!res || !res.success) {
         document.getElementById("usagePct").textContent = "—";
-        document.getElementById("bucketCount").textContent = "—";
         document.getElementById("saveFailuresCount").textContent = "—";
         return;
       }
@@ -180,11 +177,28 @@ document.addEventListener("DOMContentLoaded", async () => {
         ? Math.round((res.storageBytesInUse / res.storageQuotaBytes) * 1000) / 10
         : null;
       document.getElementById("usagePct").textContent = pct != null ? `${pct}%` : "—";
-      document.getElementById("bucketCount").textContent = res.bucketCount ?? "—";
-      document.getElementById("saveFailuresCount").textContent = res.saveFailures?.length ?? 0;
+
+      const fails = res.saveFailures || [];
+      const countEl = document.getElementById("saveFailuresCount");
+      const detailsEl = document.getElementById("saveFailuresDetails");
+      const detailEl = document.getElementById("saveFailuresDetail");
+      if (fails.length === 0) {
+        countEl.textContent = "なし";
+        if (detailsEl) detailsEl.style.display = "none";
+        if (detailEl) detailEl.textContent = "";
+      } else {
+        countEl.textContent = `${fails.length}件`;
+        if (detailsEl) detailsEl.style.display = "";
+        if (detailEl) {
+          detailEl.textContent = fails.map((e) => {
+            const t = e.ts ? new Date(e.ts).toLocaleTimeString() : "";
+            const stage = e.stage || e.emitStage || "";
+            return `${t} ${stage}`.trim();
+          }).join(" / ");
+        }
+      }
     } catch (_e) {
       document.getElementById("usagePct").textContent = "—";
-      document.getElementById("bucketCount").textContent = "—";
       document.getElementById("saveFailuresCount").textContent = "—";
     }
   }

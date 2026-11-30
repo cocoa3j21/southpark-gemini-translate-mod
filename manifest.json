@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "South Park AI Translate (Mod版)",
   "version": "2.2.4",
-  "description": "サウスパーク公式動画をGemini AIで日本版公式（小寺陽子・桑原あつし節）風に自動翻訳するChrome拡張機能",
+  "description": "サウスパーク公式動画を Gemini / DeepL で日本語字幕に自動翻訳する Chrome 拡張機能（原作風：従来の日本語吹替・字幕の雰囲気を意識した訳に対応）",
   "icons": {
     "16": "static/icon16.png",
     "48": "static/icon48.png",
