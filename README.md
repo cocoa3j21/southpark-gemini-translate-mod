@@ -1,6 +1,13 @@
 # South Park AI Translate (Mod版 v2.2.4)
 
-アニメ「サウスパーク (South Park)」公式サイト（[southparkstudios.com](https://www.southparkstudios.com/)）の動画字幕を、**Gemini AI** または DeepL API を使って自動翻訳する Chromium 系ブラウザ用拡張機能（Manifest V3 完全対応）です。
+アニメ「サウスパーク (South Park)」公式サイト（southparkstudios.com）の動画字幕を、
+Gemini AI または DeepL API を使って自動翻訳する Chromium 系ブラウザ用拡張機能です。
+
+本拡張は、DeepL API を利用した字幕翻訳拡張をベースに、
+Gemini をはじめとする複数の AI モデルへの対応、トークン切替、
+翻訳キャッシュ、字幕表示の調整などを追加した Mod 版です。
+
+Original by potproject
 
 **通常利用（デフォルト）**は **原作風（`style=kotera`）** です。従来の日本語吹替・字幕の雰囲気を意識した訳で、原文の意味・冗談・罵倒の強さは保ちます。
 
@@ -169,4 +176,4 @@ node --test --test-concurrency=1 "browser/chromium_crx/southpark-gemini-translat
 
 ## 📝 ライセンス
 
-GPLv3 (Original by potproject / Modded by Antigravity)
+GPLv3 (Original by potproject)
