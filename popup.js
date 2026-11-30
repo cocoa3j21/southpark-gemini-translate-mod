@@ -1,5 +1,7 @@
 // South Park AI Translate - Popup Script
 
+const STORAGE_LOCAL_QUOTA_BYTES = 10 * 1024 * 1024;
+
 document.addEventListener("DOMContentLoaded", async () => {
   const defaultModel =
     typeof SpGeminiStandardModel !== "undefined"
@@ -64,7 +66,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   const data = await chrome.storage.local.get([
     "engine", "gemini_key", "deepl_auth", "deepl_type",
     "style", "display_mode", "font_size", "show_notifications", "mask_kenny_mumble",
-    "context_translation_enabled", "prefetch_poll_enabled"
+    "context_translation_enabled", "prefetch_poll_enabled",
+    "cacheBaseAlias", "cacheAliasAutoGc", "aliasGcRatio"
   ]);
 
   if (data.engine) {
@@ -89,6 +92,12 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("context_translation_enabled").checked = data.context_translation_enabled === true;
   document.getElementById("prefetch_poll_enabled").checked = data.prefetch_poll_enabled === true;
 
+  if (data.cacheBaseAlias) {
+    const radio = form.querySelector(`input[name="cacheBaseAlias"][value="${data.cacheBaseAlias}"]`);
+    if (radio) radio.checked = true;
+  }
+  document.getElementById("cacheAliasAutoGc").checked = data.cacheAliasAutoGc !== false;
+  document.getElementById("aliasGcRatio").value = Math.round(((data.aliasGcRatio ?? 0.85) * 100));
   updateEngineVisibility();
 
   form.querySelectorAll('input[name="engine"]').forEach(radio => {
@@ -147,11 +156,38 @@ document.addEventListener("DOMContentLoaded", async () => {
       show_notifications: showNotifications,
       mask_kenny_mumble: maskKennyMumble,
       context_translation_enabled: contextTranslationEnabled,
-      prefetch_poll_enabled: prefetchPollEnabled
+      prefetch_poll_enabled: prefetchPollEnabled,
+      cacheBaseAlias: document.querySelector('input[name="cacheBaseAlias"]:checked').value,
+      cacheAliasAutoGc: document.getElementById("cacheAliasAutoGc").checked,
+      aliasGcRatio: document.getElementById("aliasGcRatio").value ? Number(document.getElementById("aliasGcRatio").value) / 100 : 0.85
     });
 
     showStatus("設定を保存しました！動画ページを更新すると反映されます。", "success");
+
+    await refreshCacheSummary();
   });
+
+  async function refreshCacheSummary() {
+    try {
+      const res = await chrome.runtime.sendMessage({ type: "GET_CACHE_SUMMARY" });
+      if (!res || !res.success) {
+        document.getElementById("usagePct").textContent = "—";
+        document.getElementById("bucketCount").textContent = "—";
+        document.getElementById("saveFailuresCount").textContent = "—";
+        return;
+      }
+      const pct = res.storageBytesInUse != null
+        ? Math.round((res.storageBytesInUse / res.storageQuotaBytes) * 1000) / 10
+        : null;
+      document.getElementById("usagePct").textContent = pct != null ? `${pct}%` : "—";
+      document.getElementById("bucketCount").textContent = res.bucketCount ?? "—";
+      document.getElementById("saveFailuresCount").textContent = res.saveFailures?.length ?? 0;
+    } catch (_e) {
+      document.getElementById("usagePct").textContent = "—";
+      document.getElementById("bucketCount").textContent = "—";
+      document.getElementById("saveFailuresCount").textContent = "—";
+    }
+  }
 
   document.getElementById("btn_test").addEventListener("click", async () => {
     const engine = form.querySelector('input[name="engine"]:checked').value;

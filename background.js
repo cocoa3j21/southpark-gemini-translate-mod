@@ -3026,6 +3026,36 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return false;
   }
 
+  if (request.type === "GET_CACHE_SUMMARY") {
+    (async () => {
+      try {
+        const all = await chrome.storage.local.get(null) || {};
+        const cacheKeys = Object.keys(all).filter((k) => k.startsWith("sp_cache_r"));
+        let saveFailures = [];
+        const diag = all.sp_diag_logs_v1;
+        if (diag && Array.isArray(diag.logs)) {
+          saveFailures = diag.logs.filter((e) => e && e.emitStage === "cache-save-fail").slice(-5);
+        }
+        let storageBytesInUse = null;
+        try {
+          if (chrome.storage.local.getBytesInUse) {
+            storageBytesInUse = await chrome.storage.local.getBytesInUse(null);
+          }
+        } catch (_e) {}
+        sendResponse({
+          success: true,
+          bucketCount: cacheKeys.length,
+          saveFailures: saveFailures,
+          storageBytesInUse: storageBytesInUse,
+          storageQuotaBytes: STORAGE_LOCAL_QUOTA_BYTES
+        });
+      } catch (e) {
+        sendResponse({ success: false, error: e.message });
+      }
+    })();
+    return true;
+  }
+
   if (request.type === "TRANSLATE_BATCH") {
     if (
       request.engine === "gemini" &&

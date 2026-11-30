@@ -2600,7 +2600,9 @@ async function spDiagContentLog(stage, data = {}) {
       /** E2: "full"（既定・従来）| "slim"（alias を軽量化） */
       cacheBaseAlias: "full",
       /** 2: 85% 超で見終わった話の alias を自動整理する（false で停止） */
-      cacheAliasAutoGc: true
+      cacheAliasAutoGc: true,
+      /** 自動整理発火閾値（0〜1。既定 0.85 = 85% 超）。popup 側では表示のみ、変更は不可。 */
+      aliasGcTriggerRatio: 0.85
     };
   }
 
@@ -3334,7 +3336,10 @@ async function spDiagContentLog(stage, data = {}) {
   async function runAliasAutoGc() {
     try {
       const used = await chrome.storage.local.getBytesInUse(null);
-      if (used / STORAGE_QUOTA_BYTES < ALIAS_GC_TRIGGER_RATIO) return null;
+      const triggerRatio = userSettings.aliasGcTriggerRatio != null && Number.isFinite(userSettings.aliasGcTriggerRatio)
+        ? Number(userSettings.aliasGcTriggerRatio)
+        : ALIAS_GC_TRIGGER_RATIO;
+      if (used / STORAGE_QUOTA_BYTES < triggerRatio) return null;
       const all = (await chrome.storage.local.get(null)) || {};
       const here = (String(location.pathname || "").match(/\/episodes\/([^/]+)\//) || [])[1] || "";
       const enc = new TextEncoder();
