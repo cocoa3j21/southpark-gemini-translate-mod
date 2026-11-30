@@ -14,7 +14,7 @@
 | 桶（bucket）数 | **18**（27 → 18。見終わった 4 話の 9 桶を削除） | 保護対象: `uvp08l=3` / `1nq9xv=2` / `iccjhj=6` |
 | キャッシュ総 cueId | 3,832〜3,833 | 削除 850 行で cueId は −332（他話と重複していた分） |
 | キャラ名辞書 | adopted **33 件** / candidate **1 件**（`mr_slave`） | プロンプト行 65 行。実在人物は固定しない |
-| 自動テスト | **78 ファイル / 756 ケース / failing 0** | `node D:/Workspace/scratch/run_all_tests.js` |
+| 自動テスト | **80 ファイル / 771 ケース / failing 0** | `node D:/Workspace/scratch/run_all_tests.js`（E2 の 15 本を追加） |
 | 稼働モデル | active `gemini-3.5-flash-lite` ↔ `gemini-flash-lite-latest` | `unavailable: gemini-2.5-flash-lite` / `excludedStale: gemini-3.8-flash-lite-tts` |
 | 送信レート | `minuteCap 5`（実測 4 使用） | 律速は「キュー残積」＝同時数 1 か 1 件あたりレイテンシ |
 | 未描画（triage） | `D_保存済みで未描画: 4` / `stuck: 1` | うち 3 件は `key_match`＋`isLive` ＝**描画側（窓外）**で実害なし |
@@ -35,6 +35,11 @@
 - **2026-11-30: `keyDiffLimit:20` の実測で C 案の適用範囲を確定**
   - `causeCounts {key_match:3, ctxfp_only:1}` / `followingCounts {equal:3, none:1}` / `missingBaseAlias 0` / `priorOverlaps [1,1,1,0.5]`。
   - **C 案は対象 0 件**（following が一致しないためゲート 4 で落ちる）、**A 案（双方向化）でも救えない**（部分列一致が必要）。
+- **2026-11-30: E2（alias 軽量化）＋ alias 自動整理を実装**
+  - `cacheBaseAlias: "slim"`（既定 `full`）で alias を `{t,c,s,m,a}` に軽量化。`a` は ctxfp の 40bit ハッシュ（`ctxph1:`）
+  - **実測 586 → 295 B/件（−49.7%）**。読みは旧形式（`trans`/`aliasOfFp`）と両対応＝**移行不要**
+  - `cacheAliasAutoGc: true`（既定 on）＝保存成功直後に `usedPct ≥ 85%` なら**再生中の話を除く**見終わり話の alias を最大 3 話/2MB 自動整理（80% で停止・例外は保存を壊さない）
+  - テスト **+15 本**（`content_alias_slim.test.js` 10 / `content_alias_auto_gc.test.js` 5）→ 全回帰 **80 ファイル / 771 ケース / failing 0**
 - **2026-11-30: 容量 90% 超過を解消（93.7% → 77.0%）**
   - P0 実測：alias **4,542 件 / 2,823 KiB（29%）**＝増加の主因。`usedPctIfRemoved 66.2%`
   - `spgtPruneStaleBuckets({apply:true})` = **858 行**（`raceAdjusted 0` / `removedKeys 0`）→ 93.7% → 90.0%
@@ -53,7 +58,7 @@
 | # | 項目 | 状態 | 再開条件・注意 |
 |---|---|---|---|
 | 1 | **D: ctxfp 部分列一致の設計** | **設計完了**（`local-analysis/CTXFP_SUBSEQUENCE_DESIGN.md`・165 行）／**実装は条件付き見送り推奨** | 実測頻度 1 件/55,765 秒。`ctxfp_only` が「同一話 2 件以上」or「1 再生 3 件以上」で着手。着手時も**フラグ既定 off**・`subseqReuse` 計測・`REVISION` 据え置き |
-| 2 | **E: alias 廃止の設計（-3.1 MB → 約 56%）** | **設計完了**（`local-analysis/CACHE_ALIAS_ABOLITION_DESIGN.md`）／**E2（軽量化）を推奨** | **D と同時評価**。D を残すなら **E1（完全廃止）は選べない**（D の実装場所が消える）。E1 は `cueMap-alias` 発現 0 件の実測が前提。`-3.1 MB` は**見積り**＝実測コマンドを設計に同梱 |
+| 2 | **E: alias 廃止の設計** | **E2 は実装完了**（`cacheBaseAlias: "slim"` で有効・**既定 `full`**） | E2 実測 **586 → 295 B（−49.7%）**。自動整理（`cacheAliasAutoGc`）も実装済み。**E1 全面廃止は不要** |
 | 3 | **`Terrance Mephesto → タランス・メフィスト`** | **保留（ユーザー判断）** | 既存 `Terrance → テレンス` と衝突。長い形での追加は別サイクル。現状は未対処＝誤訳リスクを許容 |
 | 4 | **`bucketOrphans` / `inActiveBucket` の path 対応** | 保留（別差分） | 現状は桶キー由来の表示で、path 解決は未対応 |
 | 5 | **`D_保存済みで未描画` の残 1 件**（`ctxfp_only` / cueId `9723328878…`） | **容認** | 窓スライド型。C 案でも A 案でも救えない。再翻訳で自然回復するため欠落として容認 |

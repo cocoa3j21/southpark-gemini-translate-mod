@@ -1800,10 +1800,11 @@ async function spDiagContentLog(stage, data = {}) {
     return spLookup.buildTranslationLookupKey(item, style || userSettings.style);
   }
 
-  /** ctxfp `ctxp<planRev>:<targetCueId>:<cueId:role>|...` を解析する（形式違いは null） */
+  /** ctxfp `ctxp<planRev>:<targetCueId>:<cueId:role>|...` を解析する（形式違いは null）
+   *  E2: alias 用の圧縮形式 `ctxph<planRev>:` も同じ構造で解析できるよう許容する。 */
   function parseCtxFingerprint(fp) {
     const v = fp == null ? "" : String(fp);
-    if (!/^ctxp\d+:/.test(v)) return null;
+    if (!/^ctxph?\d+:/.test(v)) return null;
     const first = v.indexOf(":");
     const second = v.indexOf(":", first + 1);
     if (second < 0) return null;
@@ -1825,10 +1826,44 @@ async function spDiagContentLog(stage, data = {}) {
       const idx = row.lastIndexOf(":");
       const cueId = idx >= 0 ? row.slice(0, idx) : row;
       const role = idx >= 0 ? row.slice(idx + 1) : "";
-      if (role === "following") following.push(cueId);
+      if (role === "following" || role === "f") following.push(cueId);
       else prior.push(cueId);
     }
     return { plan: parsed.plan, target: parsed.target, prior, following };
+  }
+
+  /**
+   * E2-b: alias に保存する ctxfp のトークンを短縮する。
+   *
+   * fp の比較（isCtxListPrefixOf / isCtxListSuffixOf / priorDriftOk）は**等値のみ**で行うため、
+   * cueId（20〜33 字）を 40bit のハッシュ（10 字）に置換しても判定結果は変わらない。
+   * 形式: `ctxp1:<target>:<id:role>|...` → `ctxph1:<h10>:<h10:role>|...`
+   * role は `prior`→`p` / `following`→`f` に短縮する（splitCtxFingerprintLists が両対応）。
+   */
+  function hashCtxToken(s) {
+    const v = s == null ? "" : String(s);
+    let h1 = 0x811c9dc5 >>> 0;
+    let h2 = 0x01000193 >>> 0;
+    for (let i = 0; i < v.length; i++) {
+      h1 = Math.imul(h1 ^ v.charCodeAt(i), 16777619) >>> 0;
+      h2 = (h2 + Math.imul(v.charCodeAt(i), i + 1)) >>> 0;
+    }
+    return (h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0")).slice(0, 10);
+  }
+
+  function compactCtxFingerprint(fp) {
+    const raw = fp == null ? "" : String(fp);
+    if (/^ctxph/.test(raw)) return raw;   // 二重圧縮を防ぐ（冪等）
+    const p = parseCtxFingerprint(raw);
+    if (!p) return "";
+    const list = p.list.map((row) => {
+      const i = row.lastIndexOf(":");
+      const id = i >= 0 ? row.slice(0, i) : row;
+      const role = i >= 0 ? row.slice(i + 1) : "";
+      const shortRole = role === "following" ? "f" : (role === "prior" ? "p" : role);
+      return hashCtxToken(id) + ":" + shortRole;
+    });
+    return "ctxph1:" + hashCtxToken(p.target) + ":" + list.join("|");
   }
 
   function isCtxListPrefixOf(shortList, longList) {
@@ -1928,7 +1963,7 @@ async function spDiagContentLog(stage, data = {}) {
        * Fix 4a のベース別名エントリは「独立した訳の別候補」ではなく同じ訳の別キーであるため、
        * 診断の候補数（storedAlt / sameCueIdInMemory）には数えない。
        */
-      if (entry && entry.aliasOfFp != null && entry.aliasOfFp !== "") continue;
+      if (entry && ((entry.aliasOfFp != null && entry.aliasOfFp !== "") || (entry.a != null && entry.a !== ""))) continue;
       hits.push({ key, entry });
     }
     return hits;
@@ -1937,20 +1972,29 @@ async function spDiagContentLog(stage, data = {}) {
   function classifyCacheEntryAgainstItem(item, entry) {
     if (!item || !entry || typeof entry !== "object") return ["no_entry"];
     const reasons = [];
+    /**
+     * E2: slim alias は短縮キー（s/m）で保存され、orig / start / end を持たない。
+     * そのため「slim alias」のときだけ orig/start/end の照合を省く。
+     * **full alias（aliasOfFp 持ち）は従来どおり orig/start/end を照合する**（既存契約を維持）。
+     */
+    const isSlimAlias = entry.a != null && entry.a !== "";
+    const gotSpRaw = entry.speaker != null ? entry.speaker : entry.s;
     const wantSp = item.speaker ? String(item.speaker) : "";
-    const gotSp = entry.speaker != null ? String(entry.speaker) : "";
+    const gotSp = gotSpRaw != null ? String(gotSpRaw) : "";
     if (wantSp !== gotSp) reasons.push("speaker");
     const wantMs = !!item.multiSpeaker;
-    const gotMs = !!entry.multiSpeaker;
+    const gotMs = entry.multiSpeaker != null ? !!entry.multiSpeaker : !!entry.m;
     if (wantMs !== gotMs) reasons.push("multiSpeaker");
-    const wantText = typeof item.text === "string" ? item.text : "";
-    const gotText = typeof entry.orig === "string" ? entry.orig : "";
-    if (wantText && wantText !== gotText) reasons.push("orig");
-    if (typeof item.start === "number" && typeof entry.start === "number" && item.start !== entry.start) {
-      reasons.push("start");
-    }
-    if (typeof item.end === "number" && typeof entry.end === "number" && item.end !== entry.end) {
-      reasons.push("end");
+    if (!isSlimAlias) {
+      const wantText = typeof item.text === "string" ? item.text : "";
+      const gotText = typeof entry.orig === "string" ? entry.orig : "";
+      if (wantText && wantText !== gotText) reasons.push("orig");
+      if (typeof item.start === "number" && typeof entry.start === "number" && item.start !== entry.start) {
+        reasons.push("start");
+      }
+      if (typeof item.end === "number" && typeof entry.end === "number" && item.end !== entry.end) {
+        reasons.push("end");
+      }
     }
     const wantCtx = item.contextFingerprint != null ? String(item.contextFingerprint) : "";
     const gotCtx = entry.contextFingerprint != null ? String(entry.contextFingerprint) : "";
@@ -2024,9 +2068,18 @@ async function spDiagContentLog(stage, data = {}) {
     const aliasKey = baseLookupKeyFor(item, targetStyle);
     if (aliasKey && aliasKey !== key && cMap.has(aliasKey)) {
       const aliasEntry = cMap.get(aliasKey);
-      const aliasTrans = aliasEntry && typeof aliasEntry.trans === "string" ? aliasEntry.trans : "";
-      const wantFp = item.contextFingerprint != null ? String(item.contextFingerprint) : "";
-      const gotFp = aliasEntry && aliasEntry.aliasOfFp != null ? String(aliasEntry.aliasOfFp) : "";
+      /**
+       * E2: slim alias は短縮キー（t / a）で保存される。旧形式（trans / aliasOfFp）も両対応で読む
+       * （移行不要）。compact 形式（ctxph）は表示側 fp にも同じ圧縮を掛けてから比較する。
+       */
+      const aliasTrans = aliasEntry && typeof aliasEntry.t === "string"
+        ? aliasEntry.t
+        : (aliasEntry && typeof aliasEntry.trans === "string" ? aliasEntry.trans : "");
+      let wantFp = item.contextFingerprint != null ? String(item.contextFingerprint) : "";
+      let gotFp = aliasEntry && aliasEntry.a != null
+        ? String(aliasEntry.a)
+        : (aliasEntry && aliasEntry.aliasOfFp != null ? String(aliasEntry.aliasOfFp) : "");
+      if (gotFp.startsWith("ctxph")) wantFp = compactCtxFingerprint(wantFp);
       if (aliasTrans.trim() && isFingerprintWindowDrift(gotFp, wantFp)) {
         const aliasMismatch = classifyCacheEntryAgainstItem(
           { ...item, contextFingerprint: "" },
@@ -2456,9 +2509,27 @@ async function spDiagContentLog(stage, data = {}) {
      */
     const aliasKey = baseLookupKeyFor(item, targetStyle);
     if (aliasKey && aliasKey !== key && !translatedCueMap.has(aliasKey)) {
-      const aliasEntry = cacheEntryFromItem({ ...item, contextFingerprint: "" }, translated);
-      // 読み側で「窓のズレ」かどうかを照合できるよう、元指紋を控えておく
-      aliasEntry.aliasOfFp = item.contextFingerprint != null ? String(item.contextFingerprint) : "";
+      const fp = item.contextFingerprint != null ? String(item.contextFingerprint) : "";
+      /**
+       * E2: cacheBaseAlias === "slim" のときは、読み（窓ズレ照合）に必要な最小限だけを保存する。
+       *  - t: 訳文 / c: cueId / s: speaker / m: multiSpeaker / a: 圧縮した ctxfp（ctxph1:…）
+       *  - orig / start / end / contextFingerprint は alias では照合しないので落とす（classify 側で両対応）
+       * 既定（"full"）は従来どおり + aliasOfFp を保存する。
+       */
+      let aliasEntry;
+      if (userSettings.cacheBaseAlias === "slim") {
+        aliasEntry = {
+          t: translated,
+          c: item.cueId ? item.cueId : null,
+          s: item.speaker ? item.speaker : null,
+          m: !!item.multiSpeaker,
+          a: compactCtxFingerprint(fp) || fp
+        };
+      } else {
+        aliasEntry = cacheEntryFromItem({ ...item, contextFingerprint: "" }, translated);
+        // 読み側で「窓のズレ」かどうかを照合できるよう、元指紋を控えておく
+        aliasEntry.aliasOfFp = fp;
+      }
       translatedCueMap.set(aliasKey, aliasEntry);
       if (diagOn()) {
         spDiagContentEmit("store-alias-base-key", {
@@ -2525,7 +2596,11 @@ async function spDiagContentLog(stage, data = {}) {
       show_notifications: false,
       mask_kenny_mumble: true,
       context_translation_enabled: false,
-      prefetch_poll_enabled: false
+      prefetch_poll_enabled: false,
+      /** E2: "full"（既定・従来）| "slim"（alias を軽量化） */
+      cacheBaseAlias: "full",
+      /** 2: 85% 超で見終わった話の alias を自動整理する（false で停止） */
+      cacheAliasAutoGc: true
     };
   }
 
@@ -3218,6 +3293,103 @@ async function spDiagContentLog(stage, data = {}) {
     return "model_or_key_moved_only";
   }
 
+  // === 2: 見終わった話の alias 自動整理（usedPct > 85% で発火） =================
+  /**
+   * 設計: `local-analysis/E2_SLIM_ALIAS_IMPL_PLAN.md` §4
+   *  - 保存経路（この関数群の呼び元）から 1 行フックするだけ。新しい定期実行基盤は作らない。
+   *  - 安全装置: 再生中の話は除外 / 60 秒に 1 回 / 1 回 3 話・2MB 上限 / 80% で停止 /
+   *    例外は握りつぶす（保存フローを壊さない）/ 設定 cacheAliasAutoGc=false で即無効。
+   */
+  const STORAGE_QUOTA_BYTES = 10 * 1024 * 1024;
+  const ALIAS_GC_MIN_INTERVAL_MS = 60 * 1000;
+  const ALIAS_GC_TRIGGER_RATIO = 0.85;
+  const ALIAS_GC_TARGET_RATIO = 0.8;
+  const ALIAS_GC_MAX_EPISODES = 3;
+  const ALIAS_GC_MAX_BYTES = 2 * 1024 * 1024;
+  let lastAliasGcAt = 0;
+  let lastAliasAutoGc = null;
+
+  function isAliasCacheEntry(entry) {
+    if (!entry || typeof entry !== "object") return false;
+    return (
+      (entry.aliasOfFp != null && entry.aliasOfFp !== "") ||
+      (entry.a != null && entry.a !== "")
+    );
+  }
+
+  function maybeRunAliasAutoGc() {
+    try {
+      if (userSettings.cacheAliasAutoGc === false) return null;
+      const now = Date.now();
+      if (now - lastAliasGcAt < ALIAS_GC_MIN_INTERVAL_MS) return null;
+      if (!chrome || !chrome.storage || !chrome.storage.local) return null;
+      if (typeof chrome.storage.local.getBytesInUse !== "function") return null;
+      lastAliasGcAt = now;
+      return runAliasAutoGc();
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function runAliasAutoGc() {
+    try {
+      const used = await chrome.storage.local.getBytesInUse(null);
+      if (used / STORAGE_QUOTA_BYTES < ALIAS_GC_TRIGGER_RATIO) return null;
+      const all = (await chrome.storage.local.get(null)) || {};
+      const here = (String(location.pathname || "").match(/\/episodes\/([^/]+)\//) || [])[1] || "";
+      const enc = new TextEncoder();
+      const cands = [];
+      for (const [k, v] of Object.entries(all)) {
+        if (!k.startsWith("sp_cache_r") || !v || !v.lines) continue;
+        const ep = (decodeURIComponent(k).match(/\/episodes\/([^/]+)\//) || [])[1] || "";
+        if (!ep || ep === here) continue;
+        let aliasBytes = 0;
+        let aliasN = 0;
+        for (const [lk, e] of Object.entries(v.lines)) {
+          if (!isAliasCacheEntry(e)) continue;
+          aliasBytes += enc.encode(lk + JSON.stringify(e)).length;
+          aliasN++;
+        }
+        if (aliasN) cands.push({ key: k, ep, aliasBytes, v });
+      }
+      if (!cands.length) return null;
+      cands.sort((a, b) => b.aliasBytes - a.aliasBytes);
+      let freed = 0;
+      let removed = 0;
+      let episodes = 0;
+      let cur = used;
+      for (const c of cands) {
+        if (episodes >= ALIAS_GC_MAX_EPISODES || freed >= ALIAS_GC_MAX_BYTES) break;
+        if (cur / STORAGE_QUOTA_BYTES <= ALIAS_GC_TARGET_RATIO) break;
+        const nextLines = {};
+        for (const [lk, e] of Object.entries(c.v.lines)) {
+          if (isAliasCacheEntry(e)) {
+            freed += enc.encode(lk + JSON.stringify(e)).length;
+            removed++;
+            continue;
+          }
+          nextLines[lk] = e;
+        }
+        // 破壊的変更を避ける（set が失敗しても元の桶を壊さない）
+        await chrome.storage.local.set({ [c.key]: { ...c.v, lines: nextLines } });
+        cur = await chrome.storage.local.getBytesInUse(null);
+        episodes++;
+      }
+      lastAliasAutoGc = {
+        at: new Date().toISOString(),
+        episodes,
+        removed,
+        freedBytes: freed,
+        beforePct: Math.round((used / STORAGE_QUOTA_BYTES) * 1000) / 10,
+        afterPct: Math.round((cur / STORAGE_QUOTA_BYTES) * 1000) / 10
+      };
+      if (diagOn()) spDiagContentEmit("alias-auto-gc", lastAliasAutoGc);
+      return lastAliasAutoGc;
+    } catch (e) {
+      return null;
+    }
+  }
+
   function scheduleSaveEpisodeCache(session) {
     if (!session || !isSessionActive(session)) return;
     if (saveCacheTimer) clearTimeout(saveCacheTimer);
@@ -3361,6 +3533,8 @@ async function spDiagContentLog(stage, data = {}) {
         merged = spCache.attachCacheMetadata(merged, sessionForSave);
         mergedForDiag = merged;
         await chrome.storage.local.set({ [key]: merged });
+        // 2: 容量が 85% を超えていれば、見終わった話の alias を自動整理（失敗しても保存は完了済み）
+        maybeRunAliasAutoGc();
       } catch (e) {
         noteCacheSaveFailure(keyForDiag, mergedForDiag, e);
         console.warn("[SouthPark-AI] Cache save warning:", e);
@@ -3973,6 +4147,7 @@ async function spDiagContentLog(stage, data = {}) {
       "engine", "gemini_key", "deepl_auth", "deepl_type",
       "style", "display_mode", "font_size", "show_notifications", "mask_kenny_mumble",
       "context_translation_enabled", "prefetch_poll_enabled", "sp_diag", "sp_gemini_runtime_v1",
+      "cacheBaseAlias", "cacheAliasAutoGc",
       litePrefsKey
     ]).then(async (data) => {
       applyDiagStorageFlag(data);
@@ -5518,6 +5693,12 @@ async function spDiagContentLog(stage, data = {}) {
     canCarryCacheContext,
     baseLookupKeyFor,
     isFingerprintWindowDrift,
+    compactCtxFingerprint,
+    hashCtxToken,
+    isAliasCacheEntry,
+    runAliasAutoGc,
+    maybeRunAliasAutoGc,
+    getLastAliasAutoGc: () => lastAliasAutoGc,
     parseCacheBucketKey,
     pickFallbackSiblingCacheKey,
       applyGeminiRuntimeFromStorage,
@@ -5747,6 +5928,8 @@ async function spDiagContentLog(stage, data = {}) {
         attachedVideoIds.clear();
         attachVideoIdCounter = 0;
         activeBatchCount = 0;
+        lastAliasGcAt = 0;
+        lastAliasAutoGc = null;
         batchQueueUrgent = [];
         batchQueueFuture = [];
         lastBatchCoalesceJobs = 0;
