@@ -10,7 +10,7 @@
 | 項目 | 値 | 備考 |
 |---|---|---|
 | 拡張の版 / リビジョン | `TRANSLATION_REVISION = 11` | 辞書追加では上げない契約（テスト #10 で固定） |
-| ストレージ使用率 | **93.7%**（P0 実測 2026-11-30）／`saveFailures 0` | **90% 閾値を超過**。alias が 2,823 KiB（**29%**）を占め、増加の主因。90% 超のため prune／話単位削除で応急対応中 |
+| ストレージ使用率 | **77.0%**（部分 E1 適用後・2026-11-30）／`saveFailures 0` | 93.7% → prune 858 行＋trim 74 KiB → 90.0% → 非保護 5 話の alias **2,378 件 / 1,468 KiB** 削除で **77.0%**。**恒久策は E2**（alias 636 B/件の軽量化） |
 | 桶（bucket）数 | **18**（27 → 18。見終わった 4 話の 9 桶を削除） | 保護対象: `uvp08l=3` / `1nq9xv=2` / `iccjhj=6` |
 | キャッシュ総 cueId | 3,832〜3,833 | 削除 850 行で cueId は −332（他話と重複していた分） |
 | キャラ名辞書 | adopted **33 件** / candidate **1 件**（`mr_slave`） | プロンプト行 65 行。実在人物は固定しない |
@@ -35,6 +35,12 @@
 - **2026-11-30: `keyDiffLimit:20` の実測で C 案の適用範囲を確定**
   - `causeCounts {key_match:3, ctxfp_only:1}` / `followingCounts {equal:3, none:1}` / `missingBaseAlias 0` / `priorOverlaps [1,1,1,0.5]`。
   - **C 案は対象 0 件**（following が一致しないためゲート 4 で落ちる）、**A 案（双方向化）でも救えない**（部分列一致が必要）。
+- **2026-11-30: 容量 90% 超過を解消（93.7% → 77.0%）**
+  - P0 実測：alias **4,542 件 / 2,823 KiB（29%）**＝増加の主因。`usedPctIfRemoved 66.2%`
+  - `spgtPruneStaleBuckets({apply:true})` = **858 行**（`raceAdjusted 0` / `removedKeys 0`）→ 93.7% → 90.0%
+  - `spgtTrimDiagLogs({apply:true, dropCapture:true})` = 719 → 600 件 / **74 KiB** 解放
+  - **部分 E1**（非保護 5 話 `gid3ua/2znij2/yf32xo/me0b40/rd6zxu` の alias のみ削除）＝**2,378 件 / 1,468 KiB** → **77.0%**
+  - 再生中の `aba4sz` は `location.pathname` から**自動保護**（訳を保持）。`saveFailures 0` / `stuck 0` / `orphans 0`
 - **2026-11-29: N1 第1弾**（`965b1a6`）＝ `Terrance → テレンス` / `Phillip → フィリップ` / `Satan → サタン` / コンビ名を採用。
 - **2026-11-29: P1 / F3**（待機時間の整理・診断フィルタ）＝ push 済み。
 
