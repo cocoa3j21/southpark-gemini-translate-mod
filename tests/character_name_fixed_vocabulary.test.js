@@ -144,4 +144,20 @@ test("12. 2026-11-29 追加分（テレンス／フィリップ／サタン）�
   assert.deepStrictEqual(names.getCandidateEntries().map((r) => r.id), ["mr_slave"]);
 });
 
+test("13. 2026-11-30 追加分（メフィスト博士）と、見送り 3 名の不採用を検証", () => {
+  assert.ok(lines.includes("Dr. Mephisto → メフィスト博士"), "Dr. Mephisto 未収録");
+  assert.ok(lines.includes("Dr. Alphonse Mephisto → メフィスト博士"), "フルネーム未収録");
+  assert.ok(lines.includes("Mephisto → メフィスト"), "Mephisto 単独が未収録");
+  // 息子は Terrance Mephesto（綴りが違う）→ Mephisto のキーに吸収されない
+  assert.ok(!lines.some((l) => l.startsWith("Mephesto")), "息子 Mephesto を誤ってキー化");
+  // 見送り: Scuzzlebutt / Gregory は Wikipedia JA raw に 0 行、Mecha-Streisand は実在人物由来
+  for (const absent of ["Scuzzlebutt", "スカズル", "Gregory", "グレゴリー"]) {
+    assert.ok(!block.includes(absent), "見送り対象が混入: " + absent);
+  }
+  assert.ok(!block.includes("ストライサンド"), "実在人物が混入");
+  assert.ok(names.getAdoptedEntries().some((e) => e.id === "dr_mephisto"), "dr_mephisto 未採用");
+  // 候補は mr_slave のみ（今回の追加で candidate を増やさない）
+  assert.deepStrictEqual(names.getCandidateEntries().map((e) => e.id), ["mr_slave"]);
+  assert.ok(names.getAdoptedEntries().length >= 33, "adopted " + names.getAdoptedEntries().length);
+});
 console.log(`\n${passed} tests passed.`);

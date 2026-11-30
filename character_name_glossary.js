@@ -472,6 +472,21 @@
       promptPairs: [
         ["Satan", "サタン"]
       ]
+    },
+    {
+      id: "dr_mephisto",
+      englishFormal: "Dr. Mephisto",
+      englishAliases: ["Dr. Alphonse Mephisto", "Mephisto"],
+      japaneseName: "メフィスト博士",
+      japaneseAliases: ["メフィスト"],
+      sourceUrl: WIKI_PORTAL_URL,
+      status: "adopted",
+      notes: "2026-11-30 実測で採用。Wikipedia JA L381「メフィスト博士（Dr. Alphonse Mephisto）」。**同名の息子は「タランス・メフィスト（Terrance Mephesto）」で綴りも表記も別**（本エントリの Mephisto とは一致しないため混同しない）。",
+      promptPairs: [
+        ["Dr. Mephisto", "メフィスト博士"],
+        ["Dr. Alphonse Mephisto", "メフィスト博士"],
+        ["Mephisto", "メフィスト"]
+      ]
     }
   ];
 
